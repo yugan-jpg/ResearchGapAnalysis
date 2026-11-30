@@ -6,6 +6,7 @@ from pymongo.errors import PyMongoError
 
 from app.core.config import get_settings
 from app.db.mongodb import get_database
+from app.db.vector_index import require_vector_index
 from app.modules.embeddings.errors import EmbeddingDimensionError, EmbeddingModelError, VectorSearchError
 from app.modules.embeddings.repository import EmbeddingRepository
 from app.modules.embeddings.service import get_embedding_service
@@ -20,10 +21,12 @@ async def semantic_search(request: SemanticSearchRequest) -> SemanticSearchRespo
     """Retrieve related paper chunks with MongoDB Atlas Vector Search."""
     try:
         settings = get_settings()
+        database = get_database()
+        await run_in_threadpool(require_vector_index, database, settings, {"embedding"})
         embedder = get_embedding_service()
         query_vector = await run_in_threadpool(embedder.embed_texts, [request.query])
         results = await run_in_threadpool(
-            EmbeddingRepository(get_database()).vector_search,
+            EmbeddingRepository(database).vector_search,
             query_vector[0],
             settings.vector_search_index_name,
             request.top_k,
@@ -37,7 +40,9 @@ async def semantic_search(request: SemanticSearchRequest) -> SemanticSearchRespo
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="The configured embedding dimensions do not match the loaded model.") from error
     except EmbeddingModelError as error:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
-    except (VectorSearchError, PyMongoError, RuntimeError) as error:
+    except VectorSearchError as error:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
+    except (PyMongoError, RuntimeError) as error:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Semantic search is unavailable. Confirm that the Atlas Vector Search index is active and correctly configured.",

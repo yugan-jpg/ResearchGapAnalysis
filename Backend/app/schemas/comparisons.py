@@ -67,6 +67,17 @@ class ContextCitation(BaseModel):
     quote: str = Field(min_length=1, max_length=6000)
 
 
+class ModelJudgment(BaseModel):
+    """Model-facing assessment. Passage references are resolved by the backend."""
+    model_config = ConfigDict(extra="forbid")
+
+    relationship: Relationship
+    mismatch_types: list[Mismatch] = Field(max_length=4)
+    explanation: str = Field(min_length=1, max_length=3000)
+    comparable_scope: bool = Field(strict=True)
+    context_references: list[str] = Field(min_length=2, max_length=8)
+
+
 class Judgment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

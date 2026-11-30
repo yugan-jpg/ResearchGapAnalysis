@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
+import re
 from typing import Any
 
 from pymongo import ASCENDING
@@ -7,6 +9,8 @@ from pymongo.database import Database
 from pymongo.errors import OperationFailure, PyMongoError
 
 from app.modules.embeddings.errors import EmbeddingStorageError, VectorSearchError
+
+logger = logging.getLogger("uvicorn.error")
 
 
 @dataclass(frozen=True)
@@ -118,6 +122,20 @@ class EmbeddingRepository:
         try:
             return list(self.database.paper_chunks.aggregate(pipeline))
         except (OperationFailure, PyMongoError, TypeError) as error:
+            # Atlas driver messages can contain connection details or source data.
+            # Log only a known missing-filter field and numeric driver metadata.
+            match = re.search(r"Path ['\"]([A-Za-z_][A-Za-z_0-9]*)['\"] needs to be indexed as filter", str(error))
+            allowed = {"paper_id", "chunk_id", "embedding_model", "embedding_dimensions", "embedding_status"}
+            missing = match.group(1) if match and match.group(1) in allowed else "unknown"
+            code = getattr(error, "code", None)
+            logger.warning("Atlas vector search failed type=%s code=%s missing_filter=%s timeout=%s",
+                           type(error).__name__, code if type(code) is int else "unavailable",
+                           missing, bool(getattr(error, "timeout", False)))
+            if missing != "unknown":
+                raise VectorSearchError(
+                    f"Atlas Vector Search is missing the '{missing}' filter field. "
+                    "Update the index using atlas_vector_index.json and wait until it is ready."
+                ) from error
             raise VectorSearchError(
                 "Vector search is unavailable. Confirm that the Atlas Vector Search index is created, active, and named correctly."
             ) from error

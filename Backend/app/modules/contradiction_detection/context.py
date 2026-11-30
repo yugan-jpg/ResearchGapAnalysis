@@ -6,7 +6,7 @@ from hashlib import sha256
 from app.modules.claim_extraction.errors import LLMConfigurationError
 from app.schemas.comparisons import Candidate, ComparisonContext, ContextPassage, ContextSide
 
-PROMPT_VERSION = "comparison-prompt-v2"
+PROMPT_VERSION = "comparison-prompt-v3"
 CONTEXT_VERSION = "comparison-context-v1"
 
 

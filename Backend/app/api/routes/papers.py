@@ -54,6 +54,7 @@ async def upload_paper(file: UploadFile | None = File(default=None)) -> PaperUpl
             pages_with_text=stored["pages_with_text"],
             total_chunks=stored["total_chunks"],
             status=stored["status"],
+            extraction_warnings=stored.get("extraction_warnings", []),
         )
     except FileTooLargeError as error:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(error)) from error

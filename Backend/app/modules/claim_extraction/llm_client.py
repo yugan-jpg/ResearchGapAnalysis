@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from app.core.config import Settings
 from app.modules.claim_extraction.errors import (
     ClaimResponseValidationError,
+    ComparisonResponseError,
     LLMConfigurationError,
     LLMAuthenticationError,
     LLMProviderError,
@@ -21,6 +22,27 @@ from app.schemas.claims import LLMClaimPayload
 from app.modules.claim_extraction.usage import usage_monitor
 
 logger = logging.getLogger("uvicorn.error")
+
+
+def strict_response_format(model, name):
+    """Create a provider schema; Pydantic retains detailed local validation."""
+    schema = model.model_json_schema()
+
+    def prepare(node):
+        if isinstance(node, dict):
+            for key in ("minLength", "maxLength", "minItems", "maxItems", "default"):
+                node.pop(key, None)
+            if node.get("type") == "object":
+                node["additionalProperties"] = False
+                node["required"] = list(node.get("properties", {}))
+            for value in node.values():
+                prepare(value)
+        elif isinstance(node, list):
+            for value in node:
+                prepare(value)
+
+    prepare(schema)
+    return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
 
 
 class HttpClient(Protocol):
@@ -60,6 +82,8 @@ class QwenClaimClient:
         tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
         tokens = tokens if type(tokens) is int and tokens >= 0 else "unavailable"
         logger.info("Structured comparison response finish_reason=%s completion_tokens=%s", finish, tokens)
+        if finish == "length":
+            raise ComparisonResponseError("The comparison response was truncated.", "truncated_response")
         try:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
@@ -104,10 +128,24 @@ class QwenClaimClient:
                     ),
                 },
             ],
-            "response_format": {"type": "json_object"},
+            "response_format": strict_response_format(LLMClaimPayload, "scientific_claims"),
         }
-        response_body = self._request(payload)
-        return self._parse_claims(response_body)
+        for attempt in range(self.settings.llm_max_retries + 1):
+            try:
+                response_body = self._request(payload)
+                choices = response_body.get("choices")
+                if (isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                        and choices[0].get("finish_reason") == "length"):
+                    raise ClaimResponseValidationError("The claim extraction response was truncated.", "truncated_response")
+                return self._parse_claims(response_body)
+            except ClaimResponseValidationError:
+                if attempt >= self.settings.llm_max_retries:
+                    raise
+                payload["messages"] = payload["messages"][:2] + [{
+                    "role": "user",
+                    "content": "Previous output was invalid or incomplete. Return complete JSON with all required fields and valid categories.",
+                }]
+                self._sleep(min(2 ** attempt, 8))
 
     def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
@@ -194,11 +232,12 @@ class QwenClaimClient:
             try:
                 content = json.loads(text)
             except json.JSONDecodeError as error:
-                raise ClaimResponseValidationError("The claim extraction provider did not return valid claim JSON.") from error
+                raise ClaimResponseValidationError("The claim extraction provider did not return valid claim JSON.", "malformed_json") from error
         try:
             claims = LLMClaimPayload.model_validate(content)
         except ValidationError as error:
-            raise ClaimResponseValidationError("The claim extraction provider returned claims in an invalid format.") from error
+            reason = "missing_fields" if any(issue["type"] == "missing" for issue in error.errors()) else "invalid_response"
+            raise ClaimResponseValidationError("The claim extraction provider returned claims in an invalid format.", reason) from error
         if len(claims.claims) > self.settings.claim_extraction_max_claims:
             raise ClaimResponseValidationError("The claim extraction provider exceeded the configured claim limit.")
         return claims

@@ -11,6 +11,7 @@ class PaperUploadResponse(BaseModel):
     pages_with_text: int
     total_chunks: int
     status: str
+    extraction_warnings: list[str] = Field(default_factory=list)
 
 
 class PaperMetadataResponse(BaseModel):
@@ -25,6 +26,7 @@ class PaperMetadataResponse(BaseModel):
     status: str
     created_at: datetime
     metadata: dict[str, str] = Field(default_factory=dict)
+    extraction_warnings: list[str] = Field(default_factory=list)
 
 
 class PaperListResponse(BaseModel):

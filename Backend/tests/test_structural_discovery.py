@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import mongomock
 import pytest
+from pymongo.errors import OperationFailure
 
 from app.modules.embeddings.repository import EmbeddingRepository
 from app.modules.embeddings.errors import VectorSearchError
@@ -43,6 +44,7 @@ def claim(db, claim_id, paper_id, chunk_id, text, *, status="accepted", evidence
 
 
 def discovery(db, vectors, monkeypatch, hits, neighbors=3):
+    monkeypatch.setattr("app.modules.structural_similarity.service.require_vector_index", lambda database, settings: None)
     service = StructuralSimilarityService(db, Encoder(vectors), SimpleNamespace(
         comparison_neighbors=neighbors, vector_search_index_name="configured-index",
         vector_search_candidate_multiplier=10, embedding_model_name="test-model", embedding_dimensions=2,
@@ -220,3 +222,62 @@ def test_atlas_chunk_filter_uses_in_operator():
     repository = EmbeddingRepository(SimpleNamespace(paper_chunks=Chunks()))
     repository.vector_search([1, 0], "idx", 3, 30, paper_id="p", chunk_ids=["a", "b"])
     assert {"chunk_id": {"$in": ["a", "b"]}} in captured[0]["$vectorSearch"]["filter"]["$and"]
+
+
+def test_vector_error_logs_missing_filter_without_driver_secrets(caplog):
+    class Chunks:
+        def aggregate(self, pipeline):
+            raise OperationFailure("Path 'chunk_id' needs to be indexed as filter; secret-value", code=8)
+
+    repo = EmbeddingRepository(SimpleNamespace(paper_chunks=Chunks()))
+    with pytest.raises(VectorSearchError):
+        repo.vector_search([1, 0], "idx", 3, 30, paper_id="p", chunk_ids=["a"])
+    assert "code=8" in caplog.text and "missing_filter=chunk_id" in caplog.text
+    assert "secret-value" not in caplog.text
+    with pytest.raises(VectorSearchError, match="chunk_id.*atlas_vector_index.json"):
+        repo.vector_search([1, 0], "idx", 3, 30, paper_id="p", chunk_ids=["a"])
+
+
+def test_missing_atlas_filter_does_not_affect_direct_shortlist(monkeypatch):
+    db = database()
+    source = "Carbon coating reduced surface roughness."
+    target = "Carbon coating increased surface roughness."
+    claim(db, "a", "paper-a", "source", source)
+    claim(db, "b", "paper-b", "target", target)
+    service, _ = discovery(db, {source: [1, 0], target: [1, 0]}, monkeypatch, [])
+
+    def unavailable(*args, **kwargs):
+        raise VectorSearchError("Atlas index is unavailable")
+
+    monkeypatch.setattr(service.chunks, "vector_search", unavailable)
+    assert len(service.discover("paper-a", "paper-b", None, 1, 0.6)[0]) == 1
+
+
+def test_missing_atlas_filter_is_reported_by_large_target_branch(monkeypatch):
+    db = database()
+    text = "Carbon coating reduced surface roughness."
+    claim(db, "a", "paper-a", "source", text)
+    for i in range(4):
+        claim(db, f"b{i}", "paper-b", f"chunk-{i}", text)
+    service, _ = discovery(db, {text: [1, 0]}, monkeypatch, [], neighbors=3)
+    class Chunks:
+        def aggregate(self, pipeline):
+            raise OperationFailure("Path 'chunk_id' needs to be indexed as filter", code=8)
+    service.chunks = EmbeddingRepository(SimpleNamespace(paper_chunks=Chunks()))
+    with pytest.raises(VectorSearchError, match="chunk_id.*atlas_vector_index.json"):
+        service.discover("paper-a", "paper-b", None, 1, 0.6)
+
+
+def test_large_target_preflight_stops_before_embedding_and_search(monkeypatch):
+    db = database()
+    text = "Carbon coating reduced surface roughness."
+    claim(db, "a", "paper-a", "source", text)
+    for i in range(4):
+        claim(db, f"b{i}", "paper-b", f"chunk-{i}", text)
+    service, calls = discovery(db, {text: [1, 0]}, monkeypatch, [], neighbors=3)
+    def drift(database, settings):
+        raise VectorSearchError("Field 'chunk_id' requires index type 'filter'.")
+    monkeypatch.setattr("app.modules.structural_similarity.service.require_vector_index", drift)
+    with pytest.raises(VectorSearchError, match="chunk_id"):
+        service.discover("paper-a", "paper-b", None, 1, 0.6)
+    assert not calls and not service.embedder.calls

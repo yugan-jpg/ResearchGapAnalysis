@@ -32,6 +32,8 @@ class LLMClaimPayload(BaseModel):
 class ClaimExtractionRequest(BaseModel):
     max_chunks: int = Field(default=25, ge=1, le=100)
     force: bool = False
+    retry_failed: bool = False
+    chunk_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
 
 
 class ClaimVerificationRequest(BaseModel):
@@ -88,6 +90,7 @@ class ClaimExtractionResponse(BaseModel):
     verification_review: int = 0
     verification_rejected: int = 0
     verification_unavailable: int = 0
+    failed_chunks: list[dict[str, str]] = Field(default_factory=list)
 
 
 class ClaimListResponse(BaseModel):

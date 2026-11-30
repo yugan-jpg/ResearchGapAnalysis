@@ -111,6 +111,55 @@ def test_qwen_client_reports_rate_limit_without_real_request() -> None:
         QwenClaimClient(_settings(), http_client=http_client, sleep=lambda _: None).extract_claims("paper-1", "chunk-1", 4, "source text")
 
 
+def test_extraction_invalid_chunk_does_not_block_later_chunks_and_can_be_retried():
+    database = _database_with_source_chunk()
+    database.paper_chunks.update_one({"chunk_id": "chunk-1"}, {"$set": {"chunk_index": 0}})
+    database.paper_chunks.insert_one({"chunk_id": "chunk-2", "paper_id": "paper-1", "chunk_index": 1,
+                                      "page_number": 5, "text": "The experiment enrolled twenty people."})
+
+    class PartialLLM:
+        def extract_claims(self, paper_id, chunk_id, page_number, chunk_text):
+            if chunk_id == "chunk-1":
+                raise ClaimResponseValidationError("Invalid provider response.")
+            return LLMClaimPayload(claims=[])
+
+    service = ClaimExtractionService(ClaimRepository(database), PartialLLM(), "model")
+    result = service.extract("paper-1", max_chunks=2)
+    assert result.processed_chunks == 1 and result.remaining_chunks == 1
+    assert result.failed_chunks == [{"chunk_id": "chunk-1", "reason": "malformed_response"}]
+    assert database.paper_chunks.find_one({"chunk_id": "chunk-1"})["claim_extraction_status"] == "failed"
+    assert database.paper_chunks.find_one({"chunk_id": "chunk-2"})["claim_extraction_status"] == "completed"
+    assert service.extract("paper-1", max_chunks=1).processed_chunks == 0
+    service.llm_client = FakeClaimLLM([])
+    retried = service.extract("paper-1", max_chunks=1, retry_failed=True, chunk_ids=["chunk-1"])
+    assert retried.processed_chunks == 1 and retried.remaining_chunks == 0
+    assert "claim_extraction_failure_reason" not in database.paper_chunks.find_one({"chunk_id": "chunk-1"})
+
+
+def test_chunk_status_endpoint_reports_failure_without_source_text(monkeypatch):
+    from app.api.routes import claims as routes
+    database = _database_with_source_chunk()
+    database.paper_chunks.update_one({"chunk_id": "chunk-1"}, {"$set": {
+        "claim_extraction_status": "failed", "claim_extraction_failure_reason": "invalid_response",
+    }})
+    monkeypatch.setattr(routes, "get_database", lambda: database)
+    result = routes.list_chunk_extraction_states("paper-1", extraction_status="failed", skip=0, limit=10)
+    assert result["total"] == 1 and result["chunks"][0]["claim_extraction_failure_reason"] == "invalid_response"
+    assert "text" not in result["chunks"][0]
+
+
+def test_claim_extraction_uses_strict_schema_and_retries_malformed_response():
+    bad = FakeHttpResponse(200, {"choices": [{"message": {"content": "not-json"}}]})
+    good = FakeHttpResponse(200, {"choices": [{"message": {"content": '{"claims":[]}'}}]})
+    http = FakeHttpClient([bad, good])
+    result = QwenClaimClient(_settings(llm_max_retries=1), http_client=http, sleep=lambda _: None).extract_claims(
+        "p", "c", 1, "Source text."
+    )
+    assert result.claims == []
+    assert http.calls[0][1]["json"]["response_format"]["json_schema"]["strict"] is True
+    assert "Previous output was invalid" in http.calls[1][1]["json"]["messages"][-1]["content"]
+
+
 def test_claim_extraction_stores_only_exact_source_evidence_and_prevents_duplicates() -> None:
     database = _database_with_source_chunk()
     grounded_claim = ExtractedClaim(

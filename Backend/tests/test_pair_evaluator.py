@@ -71,7 +71,7 @@ def test_models_independently_compare_evidence_and_use_shared_transport():
     primary, secondary = fake.requests
     assert primary["model"] == "pair-test-primary"
     assert secondary["model"] == "pair-test-secondary"
-    assert primary["response_format"]["type"] == "json_object"
+    assert primary["response_format"]["json_schema"]["strict"] is True
     assert secondary["response_format"]["json_schema"]["strict"] is True
     assert primary["messages"] == secondary["messages"]
     rules, data = secondary["messages"]
@@ -102,6 +102,67 @@ def test_both_models_receive_the_same_context_without_prior_judgment():
     client.verify(candidate, context)
     assert fake.requests[0]["messages"] == fake.requests[1]["messages"]
     assert response["explanation"] not in fake.requests[1]["messages"][1]["content"]
+
+
+@pytest.mark.parametrize("left,right,relationship", [
+    ("A trial reported lower blood pressure in adults.", "A review described blood pressure trials.", "insufficient_evidence"),
+    ("The classifier achieved 80% accuracy on dataset A.", "The classifier achieved 80% accuracy on dataset A.", "agreement"),
+    ("The copper sample expanded at 20 °C.", "The copper sample contracted at 20 °C.", "direct_contradiction"),
+    ("The solution pH increased after heating.", "The solution pH decreased after heating.", "partial_contradiction"),
+    ("Urban households reported higher wages.", "Rural households reported lower wages.", "contextual_differences"),
+])
+def test_references_resolve_to_each_papers_exact_evidence(left, right, relationship):
+    from app.schemas.comparisons import ComparisonContext, ContextPassage, ContextSide
+    candidate = pair(left, right)
+    context = ComparisonContext(**{
+        side: ContextSide(claim=getattr(candidate, side), metadata={}, passages=[
+            ContextPassage(paper_id=getattr(candidate, side).paper_id,
+                           chunk_id=getattr(candidate, side).chunk_id,
+                           page_number=getattr(candidate, side).page_number,
+                           text=getattr(candidate, side).supporting_evidence)])
+        for side in ("left", "right")
+    })
+    response = {"relationship": relationship, "mismatch_types": [], "explanation": "Evidence must be reviewed.",
+                "comparable_scope": relationship in ("agreement", "direct_contradiction", "partial_contradiction"),
+                "context_references": ["L0", "R0"]}
+    client, fake = evaluator([response, response])
+    for outcome in (client.classify(candidate, context), client.verify(candidate, context)):
+        assert [x.quote for x in outcome.context_citations] == [left, right]
+        assert outcome.left_quote == left and outcome.right_quote == right
+    assert fake.requests[0]["messages"] == fake.requests[1]["messages"]
+    supplied = json.loads(fake.requests[0]["messages"][1]["content"])
+    assert supplied["left"]["passages"][0]["reference"] == "L0"
+    assert supplied["right"]["passages"][0]["reference"] == "R0"
+
+
+@pytest.mark.parametrize("references", [["L0", "L1"], ["L0", "R999"], ["L0", "L0"], []])
+def test_invalid_selected_passage_references_fail_closed(references):
+    from app.schemas.comparisons import ComparisonContext, ContextSide
+    candidate = pair()
+    context = ComparisonContext(left=ContextSide(claim=candidate.left, metadata={}, passages=[]),
+                                right=ContextSide(claim=candidate.right, metadata={}, passages=[]))
+    response = {"relationship": "insufficient_evidence", "mismatch_types": [], "explanation": "Missing context.",
+                "comparable_scope": False, "context_references": references}
+    client, _ = evaluator([response])
+    with pytest.raises(ClaimResponseValidationError):
+        client.verify(candidate, context)
+
+
+def test_retry_feedback_asks_for_valid_passage_references():
+    from app.schemas.comparisons import ComparisonContext, ContextPassage, ContextSide
+    candidate = pair()
+    context = ComparisonContext(**{
+        side: ContextSide(claim=getattr(candidate, side), metadata={}, passages=[
+            ContextPassage(paper_id=getattr(candidate, side).paper_id, chunk_id=getattr(candidate, side).chunk_id,
+                           page_number=getattr(candidate, side).page_number, text=getattr(candidate, side).supporting_evidence)])
+        for side in ("left", "right")
+    })
+    bad = {"relationship": "insufficient_evidence", "mismatch_types": [], "explanation": "Missing context.",
+           "comparable_scope": False, "context_references": ["L0", "R999"]}
+    good = {**bad, "context_references": ["L0", "R0"]}
+    client, fake = evaluator([bad, good], verifier_malformed_retries=1)
+    assert client.verify(candidate, context).relationship == "insufficient_evidence"
+    assert "Select only supplied passage references" in fake.requests[1]["messages"][-1]["content"]
 
 
 @pytest.mark.parametrize("left,right,relationship,signals,explanation,comparable", [

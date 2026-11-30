@@ -1,4 +1,5 @@
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
@@ -55,7 +56,8 @@ async def extract_claims(paper_id: str, request: ClaimExtractionRequest) -> Clai
             model_name=settings.llm_model_name,
             verifier=GroqClaimVerifier(settings),
         )
-        result = await run_in_threadpool(service.extract, paper_id, request.max_chunks, request.force)
+        result = await run_in_threadpool(service.extract, paper_id, request.max_chunks, request.force,
+                                         request.retry_failed, request.chunk_ids)
         return ClaimExtractionResponse(**result.__dict__)
     except PaperNotFoundError as error:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
@@ -111,6 +113,33 @@ async def verify_existing_claims(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Claims could not be verified safely. Please try again.",
         ) from error
+
+
+@router.get("/chunks/{paper_id}", tags=["claims"])
+def list_chunk_extraction_states(
+    paper_id: str, extraction_status: Literal["pending", "failed", "completed"] | None = None,
+    skip: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200),
+):
+    """Inspect chunk extraction states without returning paper text."""
+    try:
+        database = get_database()
+        ClaimRepository(database).ensure_paper(paper_id)
+        query = {"paper_id": paper_id}
+        if extraction_status == "pending":
+            query["claim_extraction_status"] = {"$in": [None, "pending"]}
+        elif extraction_status:
+            query["claim_extraction_status"] = extraction_status
+        projection = {"_id": 0, "chunk_id": 1, "chunk_index": 1, "page_number": 1,
+                      "claim_extraction_status": 1, "claim_extraction_failure_reason": 1}
+        chunks = list(database.paper_chunks.find(query, projection).sort("chunk_index", 1).skip(skip).limit(limit))
+        for chunk in chunks:
+            chunk["claim_extraction_status"] = chunk.get("claim_extraction_status") or "pending"
+        return {"paper_id": paper_id, "chunks": chunks, "total": database.paper_chunks.count_documents(query),
+                "skip": skip, "limit": limit}
+    except PaperNotFoundError as error:
+        raise HTTPException(status_code=404, detail="Paper not found.") from error
+    except (ClaimStorageError, PyMongoError, RuntimeError) as error:
+        raise HTTPException(status_code=503, detail="The database is unavailable for chunk status retrieval.") from error
 
 
 @router.get(

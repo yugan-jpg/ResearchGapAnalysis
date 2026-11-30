@@ -84,13 +84,15 @@ class ComparisonService:
                 if failure is None:
                     raise
                 reason, http_status = failure
+                if isinstance(error, ClaimResponseValidationError):
+                    reason = getattr(error, "reason", reason)
                 record = self.repository.update_owned(record, {
                     "processing_status": "failed", "verification_status": "unavailable", "failure_reason": reason,
                 }, release=True)
             if record:
                 records.append(record)
-            if http_status != 200:
-                break  # Do not spend quota on the rest of a batch after a provider failure.
+            if http_status in (429, 503, 504) or (http_status == 502 and reason == "provider_unavailable"):
+                break  # A provider-wide failure is likely to affect the rest of the batch.
         return DetectionResponse(
             attempted=len(attempted_ids), completed=sum(r["processing_status"] == "completed" for r in records),
             failed=sum(r["processing_status"] == "failed" for r in records),

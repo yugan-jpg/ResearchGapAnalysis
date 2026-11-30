@@ -27,3 +27,4 @@ temp/
 # User-uploaded research files
 uploads/
 *.pdf
+.vscode

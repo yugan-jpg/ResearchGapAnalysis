@@ -110,6 +110,26 @@ def test_malformed_secondary_retry_uses_cached_primary(queue):
     assert evaluator.calls == ["primary", "secondary", "secondary"]
 
 
+def test_invalid_comparison_does_not_block_next_pair(queue):
+    repo, settings, candidate = queue
+    repo.enqueue(candidate, settings)
+    duplicate = candidate.model_copy(update={"left": candidate.left.model_copy(update={"claim_id": "a2"})})
+    repo.database.research_claims.insert_one({
+        **duplicate.left.model_dump(), "claim_hash": "a2", "verification_status": "accepted",
+        "factual_verdict": "accepted", "verifier_model": "secondary", "verified_at": datetime.now(timezone.utc),
+        "evidence_supported": True, "completeness": True, "numerical_consistency": True, "category_correct": True,
+    })
+    repo.enqueue(duplicate, settings)
+    class OneFailure(Evaluator):
+        def verify(self, pair, context):
+            self.calls.append("secondary")
+            if self.calls.count("secondary") == 1:
+                raise ClaimResponseValidationError("Invalid output.")
+            return decision(pair)
+    result, status = run(repo, settings, OneFailure())
+    assert status == 502 and result.attempted == 2 and result.failed == 1 and result.completed == 1
+
+
 def test_lease_expiry_and_changed_inputs_fence_old_workers(queue):
     repo, settings, pair = queue
     record, _ = repo.enqueue(pair, settings)

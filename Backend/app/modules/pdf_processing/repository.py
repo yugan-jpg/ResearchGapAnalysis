@@ -35,6 +35,7 @@ class PaperRepository:
             "status": "processing",
             "created_at": created_at,
             "metadata": extraction.metadata,
+            "extraction_warnings": extraction.warnings,
         }
         chunk_documents = [
             {
@@ -69,7 +70,7 @@ class PaperRepository:
         return self.database.papers.find_one({"paper_id": paper_id}, {"_id": 0})
 
     def list_papers(self, skip: int, limit: int) -> tuple[list[dict[str, Any]], int]:
-        projection = {"_id": 0, "paper_id": 1, "original_filename": 1, "file_size": 1, "content_sha256": 1, "total_pages": 1, "pages_with_text": 1, "total_chunks": 1, "status": 1, "created_at": 1, "metadata": 1}
+        projection = {"_id": 0, "paper_id": 1, "original_filename": 1, "file_size": 1, "content_sha256": 1, "total_pages": 1, "pages_with_text": 1, "total_chunks": 1, "status": 1, "created_at": 1, "metadata": 1, "extraction_warnings": 1}
         papers = list(self.database.papers.find({}, projection).sort("created_at", -1).skip(skip).limit(limit))
         return papers, self.database.papers.count_documents({})
 

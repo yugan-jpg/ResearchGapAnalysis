@@ -29,6 +29,15 @@ class ExtractionResult:
     def pages_with_text(self) -> int:
         return len(self.pages)
 
+    @property
+    def warnings(self) -> list[str]:
+        warnings = []
+        if self.pages_with_text < self.total_pages:
+            warnings.append("Some pages contain no extractable text; scanned content requires OCR.")
+        if any(len(page.text.strip()) < 40 for page in self.pages):
+            warnings.append("Some pages have very little extracted text; inspect the PDF for extraction quality.")
+        return warnings
+
 
 def clean_page_text(raw_text: str) -> str:
     """Normalize whitespace while retaining paragraph boundaries and Unicode."""

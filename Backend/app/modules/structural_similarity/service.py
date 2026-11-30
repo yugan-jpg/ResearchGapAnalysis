@@ -4,6 +4,7 @@ import math
 import re
 
 from app.core.config import Settings
+from app.db.vector_index import require_vector_index
 from app.modules.claim_extraction.selection import same_publication, trusted_claims
 from app.modules.embeddings.errors import EmbeddingModelError, VectorSearchError
 from app.modules.embeddings.repository import EmbeddingRepository
@@ -134,6 +135,7 @@ class StructuralSimilarityService:
         embedding_filter = {"embedding_status": "ready", "embedding_model": self.settings.embedding_model_name,
                             "embedding_dimensions": self.settings.embedding_dimensions}
         if direct_chunks is None:
+            require_vector_index(self.database, self.settings)
             ready = self.database.paper_chunks.find_one(
                 {**embedding_filter, "paper_id": target_paper_id, "chunk_id": {"$in": list(targets_by_chunk)},
                  "embedding": {"$type": "array"}}, {"_id": 1},

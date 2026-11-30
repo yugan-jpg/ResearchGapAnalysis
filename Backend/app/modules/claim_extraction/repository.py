@@ -41,10 +41,13 @@ class ClaimRepository:
         except PyMongoError as error:
             raise ClaimStorageError("The database could not confirm the selected paper.") from error
 
-    def get_chunks(self, paper_id: str, model_name: str, force: bool, limit: int) -> list[ClaimChunk]:
+    def get_chunks(self, paper_id: str, model_name: str, force: bool, limit: int,
+                   retry_failed: bool = False, chunk_ids: list[str] | None = None) -> list[ClaimChunk]:
         query: dict[str, Any] = {"paper_id": paper_id, "text": {"$type": "string", "$ne": ""}}
         if not force:
-            query["claim_extraction_status"] = {"$ne": "completed"}
+            query["claim_extraction_status"] = {"$nin": ["completed"] if retry_failed else ["completed", "failed"]}
+        if chunk_ids is not None:
+            query["chunk_id"] = {"$in": chunk_ids}
         try:
             documents = self.database.paper_chunks.find(
                 query,
@@ -364,11 +367,22 @@ class ClaimRepository:
                         "claim_extraction_model": model_name,
                         "claim_extracted_at": datetime.now(timezone.utc),
                         "claim_extraction_rejected_count": rejected_claims,
-                    }
+                    },
+                    "$unset": {"claim_extraction_failure_reason": ""},
                 },
             )
         except PyMongoError as error:
             raise ClaimStorageError("The database could not update claim extraction status.") from error
+
+    def mark_chunk_failed(self, chunk_id: str, reason: str) -> None:
+        try:
+            self.database.paper_chunks.update_one(
+                {"chunk_id": chunk_id, "claim_extraction_status": {"$ne": "completed"}},
+                {"$set": {"claim_extraction_status": "failed", "claim_extraction_failure_reason": reason,
+                          "claim_extraction_attempted_at": datetime.now(timezone.utc)}},
+            )
+        except PyMongoError as error:
+            raise ClaimStorageError("The database could not record claim extraction failure.") from error
 
     def list_claims(self, paper_id: str, skip: int, limit: int) -> tuple[list[dict[str, Any]], int]:
         try:

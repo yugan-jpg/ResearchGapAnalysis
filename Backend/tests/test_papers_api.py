@@ -63,3 +63,13 @@ def test_rejects_oversized_stream(bytes_io) -> None:
     with pytest.raises(Exception) as error:
         asyncio.run(stream_upload_to_temporary_file(file, "study.pdf", max_bytes=100))
     assert "20 MB" in str(error.value)
+
+
+def test_partial_text_and_sparse_pages_are_reported(monkeypatch, pdf_factory, bytes_io):
+    database = mongomock.MongoClient().partial_pdf_test
+    monkeypatch.setattr(papers_route, "get_database", lambda: database)
+    result = asyncio.run(papers_route.upload_paper(_upload_file(bytes_io, "partial.pdf", pdf_factory(["Short text.", ""]))))
+    assert result.pages_with_text == 1 and result.total_pages == 2
+    assert len(result.extraction_warnings) == 2 and "OCR" in result.extraction_warnings[0]
+    assert papers_route.get_paper(result.paper_id).extraction_warnings == result.extraction_warnings
+    assert papers_route.list_papers(skip=0, limit=20).papers[0].extraction_warnings == result.extraction_warnings

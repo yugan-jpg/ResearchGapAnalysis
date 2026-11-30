@@ -1,10 +1,13 @@
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Protocol
 from uuid import uuid4
 
-from app.modules.claim_extraction.errors import ClaimStorageError
+from app.modules.claim_extraction.errors import (
+    ClaimExtractionError, ClaimResponseValidationError, ClaimStorageError,
+    LLMAuthenticationError, LLMConfigurationError, LLMProviderError, LLMRateLimitError, LLMTimeoutError,
+)
 from app.modules.claim_extraction.groq_verifier import (
     GroqClaimVerifier,
     VerificationInput,
@@ -51,6 +54,7 @@ class ClaimExtractionResult:
     verification_review: int = 0
     verification_rejected: int = 0
     verification_unavailable: int = 0
+    failed_chunks: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -79,19 +83,39 @@ class ClaimExtractionService:
         self.model_name = model_name
         self.verifier = verifier
 
-    def extract(self, paper_id: str, max_chunks: int, force: bool = False) -> ClaimExtractionResult:
+    def extract(self, paper_id: str, max_chunks: int, force: bool = False,
+                retry_failed: bool = False, chunk_ids: list[str] | None = None) -> ClaimExtractionResult:
         self.repository.ensure_paper(paper_id)
-        chunks = self.repository.get_chunks(paper_id, self.model_name, force, max_chunks)
+        chunks = self.repository.get_chunks(paper_id, self.model_name, force, max_chunks, retry_failed, chunk_ids)
         rejected_claims = 0
         primary_rejections: dict[str, int] = {}
         prepared: list[PreparedClaim] = []
         generated_claims = 0
+        failed_chunks = []
+        completed_chunks = []
+        last_error = None
 
         # Complete primary extraction and deterministic source checks before
         # verifier calls, so Groq receives bounded batches rather than one
         # request per candidate claim.
         for chunk in chunks:
-            response = self.llm_client.extract_claims(chunk.paper_id, chunk.chunk_id, chunk.page_number, chunk.text)
+            try:
+                response = self.llm_client.extract_claims(chunk.paper_id, chunk.chunk_id, chunk.page_number, chunk.text)
+            except ClaimExtractionError as error:
+                last_error = error
+                reason = next((code for cls, code in (
+                    (ClaimResponseValidationError, "malformed_response"), (LLMRateLimitError, "rate_limited"),
+                    (LLMTimeoutError, "provider_timeout"), (LLMAuthenticationError, "authentication_failed"),
+                    (LLMConfigurationError, "missing_configuration"), (LLMProviderError, "provider_unavailable"),
+                ) if isinstance(error, cls)), "extraction_failed")
+                if isinstance(error, ClaimResponseValidationError):
+                    reason = error.reason
+                self.repository.mark_chunk_failed(chunk.chunk_id, reason)
+                failed_chunks.append({"chunk_id": chunk.chunk_id, "reason": reason})
+                if not isinstance(error, ClaimResponseValidationError):
+                    break
+                continue
+            completed_chunks.append(chunk)
             generated_claims += len(response.claims)
             primary_rejections[chunk.chunk_id] = 0
             for claim in response.claims:
@@ -101,6 +125,9 @@ class ClaimExtractionService:
                     continue
                 prepared.append(self._prepare_claim(chunk, claim))
 
+        if not completed_chunks and last_error is not None:
+            raise last_error
+        chunks = completed_chunks
         # Include conservative candidates from the same extraction run as well
         # as previously stored claims, so two newly processed chunks can be
         # compared in the same bounded Groq request.
@@ -158,6 +185,7 @@ class ClaimExtractionService:
             verification_review=sum(c.verification_status == "review" for c in stored_claims),
             verification_rejected=sum(c.verification_status == "rejected" for c in stored_claims),
             verification_unavailable=sum(c.verification_status == "unavailable" for c in stored_claims),
+            failed_chunks=failed_chunks,
         )
 
     def verify_existing(self, paper_id: str, limit: int, force: bool = False) -> ClaimVerificationResult:
@@ -546,7 +574,7 @@ class ClaimExtractionService:
         text = claim_text.strip()
         if len(text) < 16 or text.endswith(("...", "…", ":", ";", ",", "-", "–", "—", "(", "[")):
             return False
-        return not bool(re.search(r"\b(?:and|or|but|because|although|while)$", text.lower()))
+        return not bool(re.search(r"\b(?:and|or|but|because|although|while|the|a|an|of|to|in|at|for|with|from|by|on)$", text.lower()))
 
     @staticmethod
     def _numbers_are_supported(claim_text: str, supporting_evidence: str) -> bool:

@@ -4,6 +4,7 @@ from pathlib import Path
 import mongomock
 import pytest
 from fastapi import HTTPException
+from pymongo.errors import PyMongoError
 from starlette.datastructures import Headers, UploadFile
 
 from app.api.routes import papers as papers_route
@@ -25,6 +26,8 @@ def test_upload_duplicate_and_metadata_lookup(monkeypatch, pdf_factory, bytes_io
 
     result = asyncio.run(papers_route.upload_paper(_upload_file(bytes_io, "study.pdf", content)))
     assert result.status == "processed"
+    assert result.provenance == "unknown"
+    assert database.papers.find_one({"paper_id": result.paper_id})["provenance"] == "unknown"
 
     metadata = papers_route.get_paper(result.paper_id)
     assert metadata.original_filename == "study.pdf"
@@ -73,3 +76,15 @@ def test_partial_text_and_sparse_pages_are_reported(monkeypatch, pdf_factory, by
     assert len(result.extraction_warnings) == 2 and "OCR" in result.extraction_warnings[0]
     assert papers_route.get_paper(result.paper_id).extraction_warnings == result.extraction_warnings
     assert papers_route.list_papers(skip=0, limit=20).papers[0].extraction_warnings == result.extraction_warnings
+
+
+@pytest.mark.parametrize("error_type,expected_status", [(PyMongoError, 503), (RuntimeError, 503), (ValueError, 500)])
+def test_upload_never_exposes_internal_errors(monkeypatch, pdf_factory, bytes_io, caplog, error_type, expected_status):
+    secret = "mongodb://private-user:secret-password@example.invalid/api-key"
+    def fail():
+        raise error_type(secret)
+    monkeypatch.setattr(papers_route, "get_database", fail)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(papers_route.upload_paper(_upload_file(bytes_io, "study.pdf", pdf_factory(["Some text."]))))
+    assert error.value.status_code == expected_status
+    assert secret not in str(error.value.detail) and secret not in caplog.text

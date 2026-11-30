@@ -12,6 +12,7 @@ class PaperUploadResponse(BaseModel):
     total_chunks: int
     status: str
     extraction_warnings: list[str] = Field(default_factory=list)
+    provenance: str = "unknown"
 
 
 class PaperMetadataResponse(BaseModel):
@@ -27,6 +28,7 @@ class PaperMetadataResponse(BaseModel):
     created_at: datetime
     metadata: dict[str, str] = Field(default_factory=dict)
     extraction_warnings: list[str] = Field(default_factory=list)
+    provenance: str = "unknown"
 
 
 class PaperListResponse(BaseModel):

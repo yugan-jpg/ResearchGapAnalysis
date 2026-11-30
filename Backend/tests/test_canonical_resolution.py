@@ -29,7 +29,7 @@ def _database(*records):
     db = mongomock.MongoClient().claims
     db.research_claims.insert_many([dict(record) for record in records])
     for paper_id in {record["paper_id"] for record in records}:
-        db.papers.insert_one({"paper_id": paper_id})
+        db.papers.insert_one({"paper_id": paper_id, "provenance": "genuine"})
     for record in records:
         db.paper_chunks.insert_one({"paper_id": record["paper_id"], "chunk_id": record["chunk_id"],
                                     "page_number": 1, "text": record["supporting_evidence"]})

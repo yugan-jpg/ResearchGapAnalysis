@@ -36,6 +36,16 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 Swagger UI is available at `http://127.0.0.1:8000/docs`.
 
+Papers start with `unknown` provenance and are excluded from genuine comparison discovery. Review these dry runs before adding `--apply` to persist audited changes:
+
+```powershell
+python scripts/migrate_paper_provenance.py --known-synthetic
+python scripts/migrate_paper_provenance.py --initialize-unknown
+python scripts/migrate_paper_provenance.py --paper-id "<paper-id>" --expected-filename "<filename>" --provenance genuine --reason "Reviewed publication"
+```
+
+For synthetic fixtures, set `evidence_mode` to `synthetic` in both `/api/comparisons/similar` and `/api/comparisons/detect`; both papers must be synthetic. Ordinary comparison listings include historical records, with changed context marked stale. Future downstream consumers should use `trusted_claims` and `ComparisonRepository.eligible_comparisons` rather than interpreting raw listings as trusted evidence. Verified relationships do not automatically constitute research gaps.
+
 ## API endpoints
 
 | Method | Endpoint |

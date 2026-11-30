@@ -25,7 +25,7 @@ def queue():
     pair = Candidate(left=source("a", "increased"), right=source("b", "decreased"),
                      similarity_score=0.82, structural_signals={"variables_outcomes": ["friction"]})
     for side in (pair.left, pair.right):
-        db.papers.insert_one({"paper_id": side.paper_id})
+        db.papers.insert_one({"paper_id": side.paper_id, "provenance": "genuine"})
         db.research_claims.insert_one({
             **side.model_dump(), "claim_hash": side.claim_id,
             "verification_status": "accepted", "factual_verdict": "accepted", "verification_verdict": "accepted",
@@ -57,7 +57,65 @@ class Evaluator:
 def decision(pair, relationship="direct_contradiction", mismatch_types=()):
     return Judgment(relationship=relationship, explanation="Both passages name steel, friction and temperature.",
                     left_quote=pair.left.supporting_evidence, right_quote=pair.right.supporting_evidence,
-                    comparable_scope=True, mismatch_types=list(mismatch_types))
+                    comparable_scope=True, mismatch_types=list(mismatch_types), context_citations=[
+                        {"paper_id": side.paper_id, "chunk_id": side.chunk_id,
+                         "page_number": side.page_number, "quote": side.supporting_evidence}
+                        for side in (pair.left, pair.right)])
+
+
+def test_changed_context_is_stale_and_can_be_selectively_reevaluated(queue):
+    repo, settings, candidate = queue
+    original, _ = repo.enqueue(candidate, settings)
+    evaluator = Evaluator()
+    result, _ = run(repo, settings, evaluator)
+    assert result.comparisons[0].verification_status == "verified"
+    assert len(repo.eligible_comparisons()) == 1  # Direct contradiction, no mismatch types.
+    repo.database.papers.update_one({"paper_id": "paper-a"}, {"$set": {"metadata.title": "Changed"}})
+    row = repo.collection.find_one({"_id": original["_id"]})
+    assert repo.present([row])[0].verification_status == "stale"
+    assert repo.eligible_comparisons() == []
+    assert evaluator.calls == ["primary", "secondary"]
+    queued = repo.queue_reevaluation(row["comparison_id"])
+    assert queued["assessment_history"][-1]["assessment"]["context_hash"] == row["context_hash"]
+    request = DetectionRequest(paper_id="paper-a", comparison_id=row["comparison_id"])
+    rerun, status = ComparisonService(repo, evaluator, settings).run(request, limit=1)
+    assert status == 200 and rerun.comparisons[0].verification_status == "verified"
+    assert len(repo.eligible_comparisons()) == 1
+
+
+def test_trusted_comparisons_require_current_context_citations_and_paper_provenance(queue):
+    repo, settings, candidate = queue
+    repo.enqueue(candidate, settings)
+    run(repo, settings, Evaluator())
+    assert repo.eligible_comparisons()[0]["mismatch_types"] == []
+    repo.database.papers.update_one({"paper_id": "paper-a"}, {"$set": {"provenance": "synthetic"}})
+    assert repo.eligible_comparisons() == [] and repo.eligible_comparisons(provenance_mode="synthetic") == []
+    repo.database.papers.update_one({"paper_id": "paper-b"}, {"$set": {"provenance": "synthetic"}})
+    assert len(repo.eligible_comparisons(provenance_mode="synthetic")) == 1
+    repo.database.papers.update_one({"paper_id": "paper-a"}, {"$unset": {"provenance": ""}})
+    assert repo.eligible_comparisons(provenance_mode="synthetic") == []
+    repo.database.papers.update_one({"paper_id": "paper-a"}, {"$set": {"provenance": "genuine"}})
+    repo.database.papers.update_one({"paper_id": "paper-b"}, {"$set": {"provenance": "genuine"}})
+    repo.database.research_claims.update_one({"claim_id": "a"}, {"$set": {"factual_verdict": "rejected"}})
+    assert repo.eligible_comparisons() == []
+    repo.database.research_claims.update_one({"claim_id": "a"}, {"$set": {"factual_verdict": "accepted"}})
+    repo.collection.update_one({}, {"$set": {"primary.context_citations": []}})
+    assert repo.eligible_comparisons() == []
+    repo.collection.update_one({}, {"$set": {"context.left.metadata.title": "tampered"}})
+    assert repo.present([repo.collection.find_one({})])[0].verification_status == "stale"
+
+
+def test_changed_neighboring_passage_invalidates_context(queue):
+    repo, settings, candidate = queue
+    repo.database.paper_chunks.update_one({"chunk_id": "chunk-a"}, {"$set": {"chunk_index": 1}})
+    repo.database.paper_chunks.insert_one({"paper_id": "paper-a", "chunk_id": "neighbor", "chunk_index": 2,
+                                           "page_number": 4, "text": "Adjacent experimental context."})
+    repo.enqueue(candidate, settings)
+    run(repo, settings, Evaluator())
+    row = repo.collection.find_one({})
+    assert repo.sources_current(row)
+    repo.database.paper_chunks.update_one({"chunk_id": "neighbor"}, {"$set": {"text": "Changed context."}})
+    assert not repo.sources_current(row)
 
 
 def run(repo, config, evaluator, retry_failed=False):

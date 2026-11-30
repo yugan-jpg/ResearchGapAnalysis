@@ -26,7 +26,7 @@ def comparison_api(monkeypatch):
         ("experiment-a", "anchor-2", "Carbon coatings increased surface roughness during cyclic loading."),
         ("experiment-b", "other", "During cyclic loading, carbon coatings decreased surface roughness."),
     ):
-        db.papers.update_one({"paper_id": paper}, {"$setOnInsert": {"paper_id": paper}}, upsert=True)
+        db.papers.update_one({"paper_id": paper}, {"$setOnInsert": {"paper_id": paper, "provenance": "genuine"}}, upsert=True)
         db.paper_chunks.insert_one({"paper_id": paper, "chunk_id": claim_id, "page_number": 2, "text": text,
                                     "embedding": [1.0] * 384, "embedding_model": settings.embedding_model_name,
                                     "embedding_dimensions": 384, "embedding_status": "ready"})
@@ -80,6 +80,18 @@ def comparison_api(monkeypatch):
 
 DISCOVER = {"source_paper_id": "experiment-a", "target_paper_id": "experiment-b", "limit": 1}
 DETECT = {"paper_id": "experiment-a", "other_paper_id": "experiment-b", "limit": 1}
+
+
+def test_discovery_requires_matching_explicit_provenance(comparison_api):
+    client, db, http = comparison_api
+    db.papers.update_many({}, {"$set": {"provenance": "synthetic"}})
+    assert client.post("/api/comparisons/similar", json=DISCOVER).json()["queued"] == 0
+    assert client.post("/api/comparisons/similar", json={**DISCOVER, "evidence_mode": "synthetic"}).json()["queued"] == 1
+    assert client.post("/api/comparisons/detect", json=DETECT).json()["attempted"] == 0
+    assert http.models == []
+    assert client.post("/api/comparisons/detect", json={**DETECT, "evidence_mode": "synthetic"}).json()["completed"] == 1
+    db.papers.update_one({"paper_id": "experiment-b"}, {"$set": {"provenance": "unknown"}})
+    assert client.post("/api/comparisons/similar", json={**DISCOVER, "evidence_mode": "synthetic"}).json()["queued"] == 0
 
 
 def test_discovery_cursor_detection_cache_and_result_filters(comparison_api):

@@ -22,7 +22,7 @@ class Encoder:
 
 def database():
     db = mongomock.MongoClient().comparison
-    db.papers.insert_many([{"paper_id": "paper-a"}, {"paper_id": "paper-b"}])
+    db.papers.insert_many([{"paper_id": "paper-a", "provenance": "genuine"}, {"paper_id": "paper-b", "provenance": "genuine"}])
     return db
 
 

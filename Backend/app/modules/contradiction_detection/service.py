@@ -53,6 +53,7 @@ class ComparisonService:
         self.repository = repository
         self.evaluator = evaluator
         self.settings = settings
+        self.repository.settings = settings
 
     def run(self, request, limit: int) -> tuple[DetectionResponse, int]:
         if request.other_paper_id:
@@ -73,12 +74,13 @@ class ComparisonService:
         ) + 60
         for _ in range(limit):
             record = self.repository.reserve(request.paper_id, request.other_paper_id,
-                                             request.retry_failed, attempted_ids, lease_seconds, request.comparison_id)
+                                             request.retry_failed, attempted_ids, lease_seconds, request.comparison_id,
+                                             request.evidence_mode)
             if record is None:
                 break
             attempted_ids.append(record["_id"])
             try:
-                record = self._evaluate(record)
+                record = self._evaluate(record, request.evidence_mode)
             except ClaimExtractionError as error:
                 failure = next(((code, status) for cls, code, status in FAILURES if isinstance(error, cls)), None)
                 if failure is None:
@@ -99,8 +101,9 @@ class ComparisonService:
             stale=sum(r["processing_status"] == "stale" for r in records), comparisons=self.repository.present(records),
         ), http_status
 
-    def _evaluate(self, record):
-        if (not self.repository.sources_current(record)
+    def _evaluate(self, record, evidence_mode):
+        if (not self.repository.papers_match_provenance(record, evidence_mode)
+                or not self.repository.sources_current(record)
                 or record["primary_model"] != self.settings.llm_model_name
                 or record["verifier_model"] != self.settings.verifier_model_name):
             return self._stale(record)
@@ -134,7 +137,8 @@ class ComparisonService:
             if self.repository.update_owned(record, {"primary": primary.model_dump(mode="json")}) is None:
                 return None  # Another owner or a newer evidence revision superseded this attempt.
         secondary = self.evaluator.verify(candidate, context)
-        if not self.repository.sources_current(record):
+        if (not self.repository.papers_match_provenance(record, evidence_mode)
+                or not self.repository.sources_current(record)):
             return self._stale(record)
         current_context = build_context(self.repository.database, candidate, self.settings)
         if context_hash(current_context) != digest:

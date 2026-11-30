@@ -60,3 +60,5 @@ npm test
 ```
 
 See the [backend README](Backend/README.md) for API endpoints. Keep `.env` and credentials out of version control.
+
+Papers start with unknown provenance and are excluded from genuine comparison discovery until reviewed and classified; see the backend README for the audited migration commands.

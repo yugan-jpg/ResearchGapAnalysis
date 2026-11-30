@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import mongomock
 
 from app.modules.claim_extraction.quality import measurement_tokens, normalize_claim, source_total_warning
@@ -41,7 +43,10 @@ def test_selection_preserves_cross_paper_corroboration_and_excludes_reviews():
     db = mongomock.MongoClient().claims
     common = {"verification_status": "accepted", "evidence_supported": True,
               "numerical_consistency": True, "completeness": True, "category_correct": True,
-              "chunk_id": "c", "page_number": 1, "supporting_evidence": "Evidence."}
+              "chunk_id": "c", "page_number": 1, "supporting_evidence": "Evidence.",
+              "claim_text": "Evidence.", "category": "finding", "factual_verdict": "accepted",
+              "verified_at": datetime.now(timezone.utc), "verifier_model": "test"}
+    db.papers.insert_many([{"paper_id": p, "provenance": "genuine"} for p in ("p1", "p2")])
     db.research_claims.insert_many([
         {**common, "claim_id": "a", "paper_id": "p1"},
         {**common, "claim_id": "b", "paper_id": "p2"},

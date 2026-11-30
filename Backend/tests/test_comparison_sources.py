@@ -8,6 +8,7 @@ from app.modules.claim_extraction.selection import same_publication, trusted_cla
 
 
 def source_claim(db, claim_id, *, paper_id="paper", chunk_text="Original passage.", **fields):
+    db.papers.update_one({"paper_id": paper_id}, {"$setOnInsert": {"provenance": "genuine"}}, upsert=True)
     record = {
         "claim_id": claim_id, "paper_id": paper_id, "chunk_id": f"{paper_id}-{claim_id}",
         "page_number": 2, "claim_text": f"Claim {claim_id}.",

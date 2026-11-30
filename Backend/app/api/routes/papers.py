@@ -30,7 +30,7 @@ router = APIRouter(prefix="/papers", tags=["papers"])
 
 def _metadata_response(paper: dict) -> PaperMetadataResponse:
     """Preserve the stored field and provide the existing frontend's filename."""
-    return PaperMetadataResponse(filename=paper["original_filename"], **paper)
+    return PaperMetadataResponse(filename=paper["original_filename"], **{**paper, "provenance": paper.get("provenance") or "unknown"})
 
 
 @router.post("/upload", response_model=PaperUploadResponse, status_code=status.HTTP_201_CREATED)
@@ -65,9 +65,11 @@ async def upload_paper(file: UploadFile | None = File(default=None)) -> PaperUpl
     except DuplicatePaperError as error:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"message": str(error), "paper_id": error.paper_id}) from error
     except (StorageError, PyMongoError, RuntimeError) as error:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
+        logger.error("PDF ingestion storage failure type=%s", type(error).__name__)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="The database is unavailable for PDF ingestion. Please retry.") from error
     except Exception as error:
-        logger.exception("Unexpected PDF ingestion failure")
+        logger.error("Unexpected PDF ingestion failure type=%s", type(error).__name__)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="The PDF could not be processed safely. Please try again.") from error
     finally:
         if temporary_path:

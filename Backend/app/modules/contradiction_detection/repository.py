@@ -8,10 +8,15 @@ from uuid import uuid4
 
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
+from pymongo.errors import PyMongoError
+from pydantic import ValidationError
 
 from app.modules.claim_extraction.errors import ClaimStorageError, PaperNotFoundError
+from app.modules.claim_extraction.errors import LLMConfigurationError
 from app.modules.claim_extraction.selection import same_publication, trusted_claims
-from app.schemas.comparisons import Candidate, ClaimSource, Comparison
+from app.core.config import get_settings
+from app.modules.contradiction_detection.context import build_context, context_hash, CONTEXT_VERSION
+from app.schemas.comparisons import Candidate, ClaimSource, Comparison, ComparisonContext, Judgment
 
 
 def _digest(value) -> str:
@@ -20,9 +25,10 @@ def _digest(value) -> str:
 
 
 class ComparisonRepository:
-    def __init__(self, database):
+    def __init__(self, database, settings=None):
         self.database = database
         self.collection = database.contradictions
+        self.settings = settings or get_settings()
 
     def enqueue(self, candidate: Candidate, settings) -> tuple[dict, bool]:
         if candidate.left.claim_id >= candidate.right.claim_id:
@@ -70,10 +76,17 @@ class ComparisonRepository:
             refreshed = bool(result.modified_count)
         return self.collection.find_one({"_id": pair_id}), inserted or refreshed
 
-    def reserve(self, paper_id, other_paper_id, retry_failed, excluded, lease_seconds, comparison_id=None):
+    def reserve(self, paper_id, other_paper_id, retry_failed, excluded, lease_seconds, comparison_id=None,
+                provenance_mode=None):
         now = datetime.now(timezone.utc)
         available = ["pending", "failed"] if retry_failed else ["pending"]
-        paper_filter = {"$all": [paper_id, other_paper_id]} if other_paper_id else paper_id
+        paper_filter = {"$all": [paper_id, other_paper_id]} if other_paper_id else {"$all": [paper_id]}
+        if provenance_mode is not None:
+            if provenance_mode not in {"genuine", "synthetic"}:
+                raise ValueError("Invalid paper provenance mode.")
+            allowed = [p["paper_id"] for p in self.database.papers.find(
+                {"provenance": provenance_mode, "paper_id": {"$type": "string"}}, {"paper_id": 1})]
+            paper_filter["$not"] = {"$elemMatch": {"$nin": allowed}}
         comparison_filter = comparison_id if comparison_id else {"$exists": True}
         explicit = {} if comparison_id else {"reevaluation_requested": {"$ne": True}}
         return self.collection.find_one_and_update(
@@ -85,6 +98,11 @@ class ComparisonRepository:
                       "lease_until": now + timedelta(seconds=lease_seconds)}, "$inc": {"attempts": 1}},
             sort=[("_id", 1)], return_document=ReturnDocument.AFTER,
         )
+
+    def papers_match_provenance(self, record, provenance_mode):
+        paper_ids = record["paper_ids"]
+        return len(set(paper_ids)) == 2 and self.database.papers.count_documents(
+            {"paper_id": {"$in": paper_ids}, "provenance": provenance_mode}, limit=2) == 2
 
     def update_owned(self, record, changes, *, release=False, archive=None):
         update = {"$set": {**changes, "updated_at": datetime.now(timezone.utc)}}
@@ -105,7 +123,7 @@ class ComparisonRepository:
             raise PaperNotFoundError("Comparison not found.")
         if record["processing_status"] != "completed":
             raise ValueError("Only a completed comparison can be queued for re-evaluation.")
-        if not self.sources_current(record):
+        if not self._check_sources([record], check_context=False)[0]:
             raise ValueError("The comparison sources are no longer eligible.")
         now = datetime.now(timezone.utc)
         fields = ("primary", "secondary", "primary_model", "verifier_model", "relationship", "mismatch_types",
@@ -127,7 +145,7 @@ class ComparisonRepository:
             raise ValueError("The comparison changed while it was being queued.")
         return result
 
-    def _check_sources(self, records) -> list[bool]:
+    def _check_sources(self, records, *, check_context=True) -> list[bool]:
         requested = defaultdict(set)
         independent = {}
         for row in records:
@@ -143,13 +161,65 @@ class ComparisonRepository:
                     independent[papers] = False
         current = {}
         for paper_id, ids in requested.items():
-            rows, _, _ = trusted_claims(self.database, paper_id=paper_id, claim_ids=list(ids), limit=len(ids))
+            rows, _, _ = trusted_claims(self.database, paper_id=paper_id, claim_ids=list(ids), limit=len(ids),
+                                         provenance_mode="any")
             current.update({r["claim_id"]: ClaimSource.model_validate(r).model_dump() for r in rows})
-        return [
-            independent[tuple(row["paper_ids"])] and all(
+        results = []
+        for row in records:
+            valid = independent[tuple(row["paper_ids"])] and all(
                 current.get(row[side]["claim_id"]) == row[side] for side in ("left", "right")
-            ) for row in records
-        ]
+            )
+            if valid and check_context and row.get("processing_status") == "completed":
+                try:
+                    saved_context = ComparisonContext.model_validate(row.get("context"))
+                    valid = (row.get("context_version") == CONTEXT_VERSION
+                             and bool(row.get("context_hash"))
+                             and context_hash(saved_context) == row["context_hash"]
+                             and context_hash(build_context(self.database, Candidate.model_validate(row), self.settings))
+                             == row["context_hash"])
+                except (LLMConfigurationError, ValidationError, PyMongoError, KeyError, TypeError, ValueError):
+                    valid = False
+            results.append(bool(valid))
+        return results
+
+    def eligible_comparisons(self, *, provenance_mode="genuine", skip=0, limit=100):
+        """Select current verified relationships, with explicit research or test provenance."""
+        if provenance_mode not in {"genuine", "synthetic"}:
+            raise ValueError("Invalid paper provenance mode.")
+        if skip < 0 or limit < 1:
+            raise ValueError("Invalid comparison page.")
+        query = {"comparison_id": {"$exists": True}, "processing_status": "completed",
+                 "verification_status": "verified"}
+        # Page over database records so ineligible rows cannot hide later results.
+        eligible = []
+        for row in self.collection.find(query).sort("_id", 1):
+            papers = list(self.database.papers.find(
+                {"paper_id": {"$in": row["paper_ids"]}, "provenance": provenance_mode}, {"paper_id": 1},
+            ))
+            if len(papers) != 2 or not self.sources_current(row):
+                continue
+            try:
+                context = ComparisonContext.model_validate(row["context"])
+                for key in ("primary", "secondary"):
+                    judgment = Judgment.model_validate(row.get(key))
+                    if judgment.relationship.value != row.get("relationship"):
+                        raise ValueError("Assessment relationship changed.")
+                    for side, quote in ((context.left, judgment.left_quote), (context.right, judgment.right_quote)):
+                        if not any(quote in p.text for p in side.passages):
+                            raise ValueError("An assessment quotation is invalid.")
+                        if not any(c.quote.strip() and c.paper_id == p.paper_id and c.chunk_id == p.chunk_id
+                                   and c.page_number == p.page_number and c.quote in p.text
+                                   for c in judgment.context_citations for p in side.passages):
+                            raise ValueError("A source citation is missing or invalid.")
+            except (ValidationError, KeyError, TypeError, ValueError):
+                continue
+            if skip:
+                skip -= 1
+                continue
+            eligible.append(row)
+            if len(eligible) >= limit:
+                break
+        return eligible
 
     def sources_current(self, record) -> bool:
         return self._check_sources([record])[0]

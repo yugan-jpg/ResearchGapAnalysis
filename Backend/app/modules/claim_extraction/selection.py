@@ -46,33 +46,44 @@ def _source_checked(database: Any, records: list[dict]) -> list[dict]:
     return checked
 
 
-def eligible_claims(database: Any, paper_ids: list[str], limit: int = 200) -> list[dict[str, Any]]:
-    """Keep each paper's independent evidence, including unique partial overlaps."""
+def eligible_claims(database: Any, paper_ids: list[str], limit: int = 200,
+                    provenance_mode: str = "genuine") -> list[dict[str, Any]]:
+    """Select trusted claims while retaining independent cross-paper evidence."""
     if not paper_ids or limit < 1:
         return []
-    query = {**_eligibility_filter(), "paper_id": {"$in": paper_ids}}
-    candidates = list(database.research_claims.find(query, {"_id": 0}).limit(limit))
-    papers = {p["paper_id"]: p for p in database.papers.find(
-        {"paper_id": {"$in": paper_ids}}, {"paper_id": 1, "version_of_paper_id": 1},
-    )}
     selected = []
-    seen = set()
-    for record in _source_checked(database, candidates):
-        publication = papers.get(record["paper_id"], {}).get("version_of_paper_id") or record["paper_id"]
-        identity = (publication, normalize_claim(record.get("claim_text", "")))
-        if identity not in seen:
-            seen.add(identity)
-            selected.append(record)
+    for paper_id in paper_ids:
+        cursor = None
+        while len(selected) < limit:
+            records, cursor, _ = trusted_claims(database, paper_id=paper_id, after_claim_id=cursor,
+                                                 limit=limit - len(selected), provenance_mode=provenance_mode)
+            full_records = {r["claim_id"]: r for r in database.research_claims.find(
+                {"paper_id": paper_id, "claim_id": {"$in": [item["claim_id"] for item in records]}}, {"_id": 0})}
+            for record in records:
+                duplicate = any(
+                    normalize_claim(old["claim_text"]) == normalize_claim(record["claim_text"])
+                    and same_publication(database, old["paper_id"], record["paper_id"])
+                    for old in selected
+                )
+                if not duplicate:
+                    selected.append(full_records[record["claim_id"]])
+            if cursor is None:
+                break
     return selected
 
 
 def trusted_claims(
     database: Any, *, paper_id: str, chunk_ids: list[str] | None = None,
     claim_ids: list[str] | None = None, after_claim_id: str | None = None, limit: int = 200,
+    provenance_mode: str = "genuine",
 ) -> tuple[list[dict], str | None, int]:
     """Read a bounded page. The cursor advances even if all passages on a page fail."""
     if limit < 1:
         raise ValueError("The claim page size must be positive.")
+    if provenance_mode not in {"genuine", "synthetic", "any"}:
+        raise ValueError("Invalid paper provenance mode.")
+    if provenance_mode != "any" and not database.papers.find_one({"paper_id": paper_id, "provenance": provenance_mode}, {"_id": 1}):
+        return [], None, 0
     ids: dict[str, Any] = {"$type": "string", "$gt": after_claim_id or ""}
     if claim_ids is not None:
         ids["$in"] = claim_ids

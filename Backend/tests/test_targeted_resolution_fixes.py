@@ -26,7 +26,7 @@ def record(claim_id, text, *, factual="accepted", status="review", complete=True
 
 def database(*claims):
     db = mongomock.MongoClient().claims
-    db.papers.insert_one({"paper_id": "p"})
+    db.papers.insert_one({"paper_id": "p", "provenance": "genuine"})
     for claim in claims:
         db.research_claims.insert_one(dict(claim))
         db.paper_chunks.insert_one({"paper_id": "p", "chunk_id": claim["chunk_id"], "page_number": 1,

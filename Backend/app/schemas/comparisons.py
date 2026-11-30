@@ -107,6 +107,7 @@ class DiscoveryRequest(BaseModel):
     after_claim_id: Identifier | None = None
     limit: int | None = Field(default=None, ge=1, le=25)
     min_similarity: float | None = Field(default=None, ge=0, le=1)
+    evidence_mode: Literal["genuine", "synthetic"] = "genuine"
 
     @model_validator(mode="after")
     def distinct_ids(self):
@@ -122,6 +123,7 @@ class DetectionRequest(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=25)
     retry_failed: bool = False
     comparison_id: Identifier | None = None
+    evidence_mode: Literal["genuine", "synthetic"] = "genuine"
 
     @model_validator(mode="after")
     def distinct_ids(self):

@@ -90,6 +90,7 @@ def find_similar(request: DiscoveryRequest):
             request.source_paper_id, request.target_paper_id, request.after_claim_id,
             request.limit or settings.comparison_discovery_limit,
             settings.comparison_min_similarity if request.min_similarity is None else request.min_similarity,
+            request.evidence_mode,
         )
         repository = ComparisonRepository(database)
         comparisons = []

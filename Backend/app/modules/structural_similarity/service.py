@@ -102,12 +102,12 @@ class StructuralSimilarityService:
 
     def discover(
         self, source_paper_id: str, target_paper_id: str, after_claim_id: str | None,
-        limit: int, min_similarity: float,
+        limit: int, min_similarity: float, evidence_mode: str = "genuine",
     ) -> tuple[list[Candidate], str | None, int]:
         if same_publication(self.database, source_paper_id, target_paper_id):
             raise ValueError("Choose two independent publications for comparison.")
         records, cursor, scanned = trusted_claims(
-            self.database, paper_id=source_paper_id, after_claim_id=after_claim_id, limit=limit,
+            self.database, paper_id=source_paper_id, after_claim_id=after_claim_id, limit=limit, provenance_mode=evidence_mode,
         )
         sources = [_source(record) for record in records]
         if not sources:
@@ -119,7 +119,7 @@ class StructuralSimilarityService:
         scanned_targets = 0
         while True:
             page, target_cursor, target_scanned = trusted_claims(
-                self.database, paper_id=target_paper_id, after_claim_id=target_cursor, limit=200,
+                self.database, paper_id=target_paper_id, after_claim_id=target_cursor, limit=200, provenance_mode=evidence_mode,
             )
             scanned_targets += target_scanned
             for record in page:

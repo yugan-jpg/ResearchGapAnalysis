@@ -5,7 +5,7 @@ import pytest
 
 from app.core.config import Settings
 from app.db.indexes import initialize_database
-from app.modules.claim_extraction.errors import LLMRateLimitError
+from app.modules.claim_extraction.errors import ClaimResponseValidationError, LLMRateLimitError
 from app.modules.contradiction_detection.repository import ComparisonRepository
 from app.modules.contradiction_detection.service import ComparisonService, reconcile
 from app.schemas.comparisons import Candidate, ClaimSource, DetectionRequest, Judgment
@@ -43,11 +43,11 @@ class Evaluator:
         self.calls = []
         self.interrupt = False
 
-    def classify(self, pair):
+    def classify(self, pair, context):
         self.calls.append("primary")
         return decision(pair)
 
-    def verify(self, pair):
+    def verify(self, pair, context):
         self.calls.append("secondary")
         if self.interrupt:
             raise LLMRateLimitError("simulated private provider message")
@@ -85,6 +85,28 @@ def test_secondary_failure_preserves_primary_for_explicit_retry(queue):
     assert row.sources_current and row.attempts == 2 and row.comparison_id == record["_id"]
     assert not repo.enqueue(candidate, settings)[1]
     assert run(repo, settings, evaluator, retry_failed=True)[0].attempted == 0
+    assert evaluator.calls == ["primary", "secondary", "secondary"]
+
+
+def test_malformed_secondary_retry_uses_cached_primary(queue):
+    repo, settings, candidate = queue
+    repo.enqueue(candidate, settings)
+
+    class MalformedEvaluator(Evaluator):
+        def verify(self, pair, context):
+            self.calls.append("secondary")
+            if self.interrupt:
+                raise ClaimResponseValidationError("Malformed response.")
+            return decision(pair)
+
+    evaluator = MalformedEvaluator()
+    evaluator.interrupt = True
+    first, status = run(repo, settings, evaluator)
+    assert status == 502 and first.comparisons[0].failure_reason == "malformed_response"
+    assert first.comparisons[0].primary and first.comparisons[0].assessment_input_key
+    evaluator.interrupt = False
+    second, status = run(repo, settings, evaluator, retry_failed=True)
+    assert status == 200 and second.completed == 1
     assert evaluator.calls == ["primary", "secondary", "secondary"]
 
 
@@ -161,3 +183,50 @@ def test_verifier_disabled_does_not_consume_primary_quota(queue):
     report, status = run(repo, settings, evaluator)
     assert status == 503 and report.comparisons[0].failure_reason == "missing_configuration"
     assert not evaluator.calls
+
+
+def test_selective_reevaluation_archives_and_requires_comparison_id(queue):
+    repo, settings, pair = queue
+    saved, _ = repo.enqueue(pair, settings)
+    evaluator = Evaluator()
+    initial, _ = run(repo, settings, evaluator)
+    old = initial.comparisons[0]
+    assert old.context_hash and old.prompt_version and old.assessment_input_key
+    queued = repo.queue_reevaluation(saved["comparison_id"])
+    assert queued["processing_status"] == "pending"
+    history = queued["assessment_history"][0]["assessment"]
+    assert history["context_hash"] == old.context_hash and history["primary"] and history["secondary"]
+    assert run(repo, settings, evaluator)[0].attempted == 0
+    with pytest.raises(ValueError):
+        repo.queue_reevaluation(saved["comparison_id"])
+    request = DetectionRequest(paper_id="paper-a", comparison_id=saved["comparison_id"], limit=1)
+    new, status = ComparisonService(repo, evaluator, settings).run(request, limit=1)
+    assert status == 200 and new.completed == 1 and len(new.comparisons[0].assessment_history) == 1
+    assert evaluator.calls == ["primary", "secondary", "primary", "secondary"]
+
+
+def test_reevaluation_refuses_revoked_sources_without_mutation(queue):
+    repo, settings, pair = queue
+    saved, _ = repo.enqueue(pair, settings)
+    run(repo, settings, Evaluator())
+    repo.database.research_claims.update_one({"claim_id": "a"}, {"$set": {"verification_status": "rejected"}})
+    with pytest.raises(ValueError, match="sources"):
+        repo.queue_reevaluation(saved["comparison_id"])
+    record = repo.collection.find_one({"_id": saved["_id"]})
+    assert record["processing_status"] == "completed" and "assessment_history" not in record
+
+
+def test_changed_context_on_retry_archives_partial_and_repeats_primary(queue):
+    repo, settings, pair = queue
+    saved, _ = repo.enqueue(pair, settings)
+    evaluator = Evaluator()
+    evaluator.interrupt = True
+    first, _ = run(repo, settings, evaluator)
+    old_hash = first.comparisons[0].context_hash
+    repo.database.papers.update_one({"paper_id": "paper-a"}, {"$set": {"metadata.title": "Updated title"}})
+    evaluator.interrupt = False
+    second, _ = run(repo, settings, evaluator, retry_failed=True)
+    record = second.comparisons[0]
+    assert record.context_hash != old_hash
+    assert record.assessment_history[0]["assessment"]["context_hash"] == old_hash
+    assert evaluator.calls == ["primary", "secondary", "primary", "secondary"]

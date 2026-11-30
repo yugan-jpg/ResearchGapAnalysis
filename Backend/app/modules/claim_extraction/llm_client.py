@@ -42,17 +42,31 @@ class QwenClaimClient:
     def structured_completion(self, messages: list[dict[str, str]], response_format: dict) -> str:
         """Request a structured chat message using the shared monitored transport."""
         self._validate_configuration()
-        body = self._request({
-            "model": self.settings.llm_model_name,
-            "temperature": 0,
-            "messages": messages,
-            "response_format": response_format,
-        })
+        try:
+            body = self._request({
+                "model": self.settings.llm_model_name,
+                "temperature": 0,
+                "messages": messages,
+                "response_format": response_format,
+            })
+        except ClaimResponseValidationError:
+            logger.warning("Comparison validation stage=response_envelope_json")
+            raise
+        choices = body.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        finish = choice.get("finish_reason")
+        finish = finish if finish in ("stop", "length", "content_filter", "tool_calls") else "unavailable"
+        usage = body.get("usage")
+        tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        tokens = tokens if type(tokens) is int and tokens >= 0 else "unavailable"
+        logger.info("Structured comparison response finish_reason=%s completion_tokens=%s", finish, tokens)
         try:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
+            logger.warning("Comparison validation stage=missing_message")
             raise ClaimResponseValidationError("The provider returned no structured message.") from error
         if not isinstance(content, str) or not content.strip():
+            logger.warning("Comparison validation stage=empty_message")
             raise ClaimResponseValidationError("The provider returned an empty structured message.")
         return content
 

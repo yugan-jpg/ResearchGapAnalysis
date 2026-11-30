@@ -82,6 +82,28 @@ def test_models_independently_compare_evidence_and_use_shared_transport():
     assert result["explanation"] not in data["content"]
 
 
+def test_both_models_receive_the_same_context_without_prior_judgment():
+    from app.schemas.comparisons import ComparisonContext, ContextPassage, ContextSide
+    candidate = pair()
+    context = ComparisonContext(**{
+        name: ContextSide(claim=getattr(candidate, name), metadata={"title": "Study"},
+                          passages=[ContextPassage(paper_id=getattr(candidate, name).paper_id,
+                                                   chunk_id=getattr(candidate, name).chunk_id,
+                                                   page_number=getattr(candidate, name).page_number,
+                                                   text=getattr(candidate, name).supporting_evidence)])
+        for name in ("left", "right")
+    })
+    citations = [{"paper_id": getattr(candidate, name).paper_id, "chunk_id": getattr(candidate, name).chunk_id,
+                  "page_number": getattr(candidate, name).page_number,
+                  "quote": getattr(candidate, name).supporting_evidence} for name in ("left", "right")]
+    response = judgment(context_citations=citations)
+    client, fake = evaluator([response, response])
+    client.classify(candidate, context)
+    client.verify(candidate, context)
+    assert fake.requests[0]["messages"] == fake.requests[1]["messages"]
+    assert response["explanation"] not in fake.requests[1]["messages"][1]["content"]
+
+
 @pytest.mark.parametrize("left,right,relationship,signals,explanation,comparable", [
     ("The estimate improved in adults.", "The estimate worsened in children.", "contextual_differences",
      ["population_context"], "The studies report estimates in different age groups.", False),
@@ -116,6 +138,35 @@ def test_secondary_retries_only_within_configured_budget():
     client, fake = evaluator(["{", judgment()], verifier_malformed_retries=1)
     assert client.verify(pair()).relationship == "direct_contradiction"
     assert len(fake.requests) == 2
+
+
+@pytest.mark.parametrize("payload,stage", [
+    ("invalid JSON secret-data", "invalid_json"),
+    (judgment(comparable_scope=False), "pydantic_validation"),
+    (judgment(left_quote="secret-data"), "supporting_quote"),
+])
+def test_validation_logs_stage_without_response_content(caplog, payload, stage):
+    client, _ = evaluator([payload])
+    with pytest.raises(ClaimResponseValidationError):
+        client.verify(pair())
+    assert f"stage={stage}" in caplog.text
+    assert "role=secondary" in caplog.text
+    assert "secret-data" not in caplog.text
+
+
+def test_logs_truncation_and_usage_without_response_body(caplog):
+    class Truncated:
+        def post(self, url, **kwargs):
+            return httpx.Response(200, json={"choices": [{"finish_reason": "length",
+                                  "message": {"content": "{ private-output"}}],
+                                  "usage": {"completion_tokens": 77}})
+    client, _ = evaluator([])
+    client._http_client = Truncated()
+    with caplog.at_level("INFO", logger="uvicorn.error"):
+        with pytest.raises(ClaimResponseValidationError):
+            client.verify(pair())
+    assert "finish_reason=length" in caplog.text and "completion_tokens=77" in caplog.text
+    assert "private-output" not in caplog.text
 
 
 @pytest.mark.parametrize("error,kind", [(429, LLMRateLimitError), (503, LLMProviderError),

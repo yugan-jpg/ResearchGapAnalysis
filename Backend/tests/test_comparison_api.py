@@ -56,6 +56,11 @@ def comparison_api(monkeypatch):
             result = {"relationship": "partial_contradiction", "mismatch_types": [], "comparable_scope": True,
                       "left_quote": evidence["left"]["supporting_evidence"],
                       "right_quote": evidence["right"]["supporting_evidence"],
+                      "context_citations": [
+                          {"paper_id": evidence[side]["paper_id"], "chunk_id": evidence[side]["chunk_id"],
+                           "page_number": evidence[side]["page_number"], "quote": evidence[side]["supporting_evidence"]}
+                          for side in ("left", "right")
+                      ],
                       "explanation": "The coating findings have opposite directions under cyclic loading."}
             return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
 
@@ -169,3 +174,21 @@ def test_configuration_failure_preserves_original_503_without_logging_unknown_va
     assert response.status_code == 503
     assert "in broken_settings" in caplog.text and "RuntimeError" in caplog.text
     assert "sensitive configuration failure" not in caplog.text
+
+
+def test_selected_reevaluation_is_queued_and_processed_by_id(comparison_api):
+    client, db, http = comparison_api
+    base = "/api/comparisons"
+    client.post(base + "/similar", json=DISCOVER)
+    original = client.post(base + "/detect", json=DETECT).json()["comparisons"][0]
+    pair_id = original["comparison_id"]
+    assert original["context_hash"] and len(http.models) == 2
+    queued = client.post(f"{base}/{pair_id}/reevaluate")
+    assert queued.status_code == 200 and queued.json()["processing_status"] == "pending"
+    assert len(queued.json()["assessment_history"]) == 1 and len(http.models) == 2
+    assert client.post(f"{base}/{pair_id}/reevaluate").status_code == 409
+    assert client.post(base + "/detect", json=DETECT).json()["attempted"] == 0
+    result = client.post(base + "/detect", json={**DETECT, "comparison_id": pair_id})
+    assert result.status_code == 200 and result.json()["completed"] == 1
+    assert len(http.models) == 4
+    assert db.contradictions.find_one({"comparison_id": pair_id})["assessment_history"][0]["assessment"]["context_hash"] == original["context_hash"]

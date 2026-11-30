@@ -17,7 +17,7 @@ from app.modules.embeddings.errors import EmbeddingError
 from app.modules.embeddings.service import get_embedding_service
 from app.modules.structural_similarity.service import StructuralSimilarityService
 from app.schemas.comparisons import (
-    ComparisonList, DetectionRequest, DetectionResponse, DiscoveryRequest, DiscoveryResponse,
+    Comparison, ComparisonList, DetectionRequest, DetectionResponse, DiscoveryRequest, DiscoveryResponse,
     Mismatch, ProcessingStatus, Relationship,
 )
 
@@ -116,6 +116,20 @@ def detect(request: DetectionRequest, response: Response):
         service = ComparisonService(ComparisonRepository(get_database()), PairEvaluator(settings), settings)
         report, response.status_code = service.run(request, request.limit or settings.comparison_detection_limit)
         return report
+
+
+@router.post("/{comparison_id}/reevaluate", response_model=Comparison)
+def queue_reevaluation(comparison_id: str):
+    """Queue one completed comparison; detection is a separate, explicit request."""
+    with _api_errors():
+        repository = ComparisonRepository(get_database())
+        try:
+            record = repository.queue_reevaluation(comparison_id)
+        except PaperNotFoundError as error:
+            raise HTTPException(404, "Comparison not found.") from error
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        return repository.present([record])[0]
 
 
 @router.get("", response_model=ComparisonList)

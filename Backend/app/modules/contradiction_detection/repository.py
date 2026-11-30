@@ -41,6 +41,8 @@ class ComparisonRepository:
             "processing_status": "pending", "verification_status": "pending", "updated_at": now,
             "attempts": 0, "primary": None, "secondary": None, "relationship": None,
             "explanation": None, "mismatch_types": [], "failure_reason": None,
+            "context": None, "context_hash": None, "context_version": None, "prompt_version": None,
+            "assessment_input_key": None, "reevaluation_requested": False,
         }
         try:
             result = self.collection.update_one(
@@ -50,18 +52,32 @@ class ComparisonRepository:
         except DuplicateKeyError:
             # A simultaneous discovery inserted the reverse-direction pair.
             inserted = False
-        refreshed = self.collection.update_one(
-            {"_id": pair_id, "$or": [{"input_key": {"$ne": key}}, {"processing_status": "stale"}]},
-            {"$set": pending, "$unset": {"lease_id": "", "lease_until": ""}},
-        )
-        return self.collection.find_one({"_id": pair_id}), inserted or bool(refreshed.modified_count)
+        current = self.collection.find_one({"_id": pair_id})
+        refreshed = False
+        if current and (current.get("input_key") != key or current.get("processing_status") == "stale"):
+            fields = ("primary", "secondary", "primary_model", "verifier_model", "relationship", "mismatch_types",
+                      "explanation", "verification_status", "context", "context_hash", "context_version",
+                      "prompt_version", "assessment_input_key", "updated_at", "failure_reason")
+            update = {"$set": pending, "$unset": {"lease_id": "", "lease_until": ""}}
+            if current.get("primary") or current.get("secondary"):
+                update["$push"] = {"assessment_history": {"archived_at": now,
+                                   "assessment": {f: current[f] for f in fields if f in current}}}
+            result = self.collection.update_one(
+                {"_id": pair_id, "input_key": current.get("input_key"),
+                 "processing_status": current.get("processing_status"), "updated_at": current.get("updated_at")},
+                update,
+            )
+            refreshed = bool(result.modified_count)
+        return self.collection.find_one({"_id": pair_id}), inserted or refreshed
 
-    def reserve(self, paper_id, other_paper_id, retry_failed, excluded, lease_seconds):
+    def reserve(self, paper_id, other_paper_id, retry_failed, excluded, lease_seconds, comparison_id=None):
         now = datetime.now(timezone.utc)
         available = ["pending", "failed"] if retry_failed else ["pending"]
         paper_filter = {"$all": [paper_id, other_paper_id]} if other_paper_id else paper_id
+        comparison_filter = comparison_id if comparison_id else {"$exists": True}
+        explicit = {} if comparison_id else {"reevaluation_requested": {"$ne": True}}
         return self.collection.find_one_and_update(
-            {"comparison_id": {"$exists": True}, "paper_ids": paper_filter, "_id": {"$nin": excluded},
+            {"comparison_id": comparison_filter, "paper_ids": paper_filter, "_id": {"$nin": excluded}, **explicit,
              "$or": [{"processing_status": {"$in": available}},
                      {"processing_status": "processing", "lease_until": {"$lte": now}}]},
             {"$set": {"processing_status": "processing", "verification_status": "pending",
@@ -70,14 +86,46 @@ class ComparisonRepository:
             sort=[("_id", 1)], return_document=ReturnDocument.AFTER,
         )
 
-    def update_owned(self, record, changes, *, release=False):
+    def update_owned(self, record, changes, *, release=False, archive=None):
         update = {"$set": {**changes, "updated_at": datetime.now(timezone.utc)}}
+        if archive is not None:
+            update["$push"] = {"assessment_history": {"archived_at": datetime.now(timezone.utc),
+                                                       "assessment": archive}}
         if release:
             update["$unset"] = {"lease_id": "", "lease_until": ""}
         return self.collection.find_one_and_update(
             {"_id": record["_id"], "lease_id": record["lease_id"], "input_key": record["input_key"]},
             update, return_document=ReturnDocument.AFTER,
         )
+
+    def queue_reevaluation(self, comparison_id):
+        """Queue one completed, still-trusted comparison and retain its assessment."""
+        record = self.collection.find_one({"comparison_id": comparison_id})
+        if record is None:
+            raise PaperNotFoundError("Comparison not found.")
+        if record["processing_status"] != "completed":
+            raise ValueError("Only a completed comparison can be queued for re-evaluation.")
+        if not self.sources_current(record):
+            raise ValueError("The comparison sources are no longer eligible.")
+        now = datetime.now(timezone.utc)
+        fields = ("primary", "secondary", "primary_model", "verifier_model", "relationship", "mismatch_types",
+                  "explanation", "verification_status", "context", "context_hash", "context_version",
+                  "prompt_version", "assessment_input_key", "updated_at", "failure_reason")
+        snapshot = {key: record[key] for key in fields if key in record}
+        result = self.collection.find_one_and_update(
+            {"_id": record["_id"], "processing_status": "completed", "input_key": record["input_key"],
+             "updated_at": record["updated_at"]},
+            {"$push": {"assessment_history": {"archived_at": now, "assessment": snapshot}},
+             "$set": {"processing_status": "pending", "verification_status": "pending", "primary": None,
+                      "secondary": None, "relationship": None, "mismatch_types": [], "explanation": None,
+                      "context": None, "context_hash": None, "context_version": None, "prompt_version": None,
+                      "assessment_input_key": None, "failure_reason": None, "updated_at": now,
+                      "reevaluation_requested": True}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if result is None:
+            raise ValueError("The comparison changed while it was being queued.")
+        return result
 
     def _check_sources(self, records) -> list[bool]:
         requested = defaultdict(set)

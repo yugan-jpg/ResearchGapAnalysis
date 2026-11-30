@@ -4,6 +4,8 @@ from app.modules.claim_extraction.errors import (
 )
 from app.modules.claim_extraction.repository import ClaimRepository
 from app.modules.claim_extraction.selection import same_publication
+from app.modules.contradiction_detection.context import build_context, context_hash, CONTEXT_VERSION, PROMPT_VERSION
+from app.modules.contradiction_detection.repository import _digest
 from app.schemas.comparisons import Candidate, DetectionResponse, Judgment, Mismatch, Relationship
 
 
@@ -71,7 +73,7 @@ class ComparisonService:
         ) + 60
         for _ in range(limit):
             record = self.repository.reserve(request.paper_id, request.other_paper_id,
-                                             request.retry_failed, attempted_ids, lease_seconds)
+                                             request.retry_failed, attempted_ids, lease_seconds, request.comparison_id)
             if record is None:
                 break
             attempted_ids.append(record["_id"])
@@ -105,14 +107,35 @@ class ComparisonService:
         if self.settings.llm_model_name == self.settings.verifier_model_name:
             raise LLMConfigurationError("Independent comparison verification requires distinct configured models.")
         candidate = Candidate.model_validate(record)
-        if record.get("primary"):
+        context = build_context(self.repository.database, candidate, self.settings)
+        digest = context_hash(context)
+        assessment_key = _digest([record["input_key"], PROMPT_VERSION, CONTEXT_VERSION, digest,
+                                  self.settings.llm_model_name, self.settings.verifier_model_name])
+        reuse_primary = record.get("primary") and record.get("assessment_input_key") == assessment_key
+        if not reuse_primary:
+            prior = None
+            if record.get("primary"):
+                fields = ("primary", "secondary", "primary_model", "verifier_model", "context", "context_hash",
+                          "context_version", "prompt_version", "assessment_input_key", "verification_status")
+                prior = {field: record[field] for field in fields if field in record}
+            updated = self.repository.update_owned(record, {
+                "context": context.model_dump(mode="json"), "context_hash": digest,
+                "context_version": CONTEXT_VERSION, "prompt_version": PROMPT_VERSION,
+                "assessment_input_key": assessment_key, "primary": None,
+            }, archive=prior)
+            if updated is None:
+                return None
+        if reuse_primary:
             primary = Judgment.model_validate(record["primary"])
         else:
-            primary = self.evaluator.classify(candidate)
+            primary = self.evaluator.classify(candidate, context)
             if self.repository.update_owned(record, {"primary": primary.model_dump(mode="json")}) is None:
                 return None  # Another owner or a newer evidence revision superseded this attempt.
-        secondary = self.evaluator.verify(candidate)
+        secondary = self.evaluator.verify(candidate, context)
         if not self.repository.sources_current(record):
+            return self._stale(record)
+        current_context = build_context(self.repository.database, candidate, self.settings)
+        if context_hash(current_context) != digest:
             return self._stale(record)
         return self.repository.update_owned(record, reconcile(primary, secondary), release=True)
 

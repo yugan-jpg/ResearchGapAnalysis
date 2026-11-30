@@ -41,6 +41,32 @@ class Candidate(BaseModel):
     structural_signals: dict[str, list[str]]
 
 
+class ContextPassage(BaseModel):
+    paper_id: str
+    chunk_id: str
+    page_number: int
+    text: str
+
+
+class ContextSide(BaseModel):
+    claim: ClaimSource
+    metadata: dict[str, str]
+    passages: list[ContextPassage]
+
+
+class ComparisonContext(BaseModel):
+    left: ContextSide
+    right: ContextSide
+
+
+class ContextCitation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    paper_id: str
+    chunk_id: str
+    page_number: int
+    quote: str = Field(min_length=1, max_length=6000)
+
+
 class Judgment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -50,6 +76,7 @@ class Judgment(BaseModel):
     left_quote: str = Field(min_length=1, max_length=6000)
     right_quote: str = Field(min_length=1, max_length=6000)
     comparable_scope: bool = Field(strict=True)
+    context_citations: list[ContextCitation] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def check_conclusion(self):
@@ -83,6 +110,7 @@ class DetectionRequest(BaseModel):
     other_paper_id: Identifier | None = None
     limit: int | None = Field(default=None, ge=1, le=25)
     retry_failed: bool = False
+    comparison_id: Identifier | None = None
 
     @model_validator(mode="after")
     def distinct_ids(self):
@@ -110,6 +138,12 @@ class Comparison(Candidate):
     attempts: int
     updated_at: datetime
     sources_current: bool
+    context: ComparisonContext | None = None
+    context_hash: str | None = None
+    context_version: str | None = None
+    prompt_version: str | None = None
+    assessment_input_key: str | None = None
+    assessment_history: list[dict] = Field(default_factory=list)
 
 
 class DiscoveryResponse(BaseModel):

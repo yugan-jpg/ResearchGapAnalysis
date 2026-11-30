@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     comparison_neighbors: int = Field(default=5, ge=1, le=20)
     comparison_discovery_limit: int = Field(default=5, ge=1, le=25)
     comparison_detection_limit: int = Field(default=2, ge=1, le=25)
+    comparison_context_side_bytes: int = Field(default=10000, ge=1000, le=50000)
+    comparison_context_total_bytes: int = Field(default=20000, ge=2000, le=100000)
 
 
 @lru_cache

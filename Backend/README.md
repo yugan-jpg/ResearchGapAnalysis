@@ -87,6 +87,7 @@ Swagger: http://127.0.0.1:8000/docs
 | POST | `/api/comparisons/similar` |
 | POST | `/api/comparisons/detect` |
 | GET | `/api/comparisons` |
+| POST | `/api/comparisons/{comparison_id}/reevaluate` |
 
 Maintenance scripts for historical repair, duplicate resolution and targeted re-verification are available in `scripts/`. Use `--help` for usage.
 
@@ -128,8 +129,14 @@ Optional settings in `.env.example` control discovery and processing:
 | `COMPARISON_NEIGHBORS` | 5 | Maximum target chunks and returned pairs per source claim |
 | `COMPARISON_DISCOVERY_LIMIT` | 5 | Maximum source claims scanned per request |
 | `COMPARISON_DETECTION_LIMIT` | 2 | Maximum queued pairs evaluated per request |
+| `COMPARISON_CONTEXT_SIDE_BYTES` | 10000 | Serialized scientific context budget per paper |
+| `COMPARISON_CONTEXT_TOTAL_BYTES` | 20000 | Serialized scientific context budget for both papers |
 
 When trusted claims occupy no more chunks than the neighbor limit, discovery checks those chunks directly. Larger targets use bounded Atlas retrieval filtered to trusted claim-bearing chunks. Candidates must pass the cosine threshold and a shared-term structural screen. The target scan is limited to 100,000 eligible records and 10,000 trusted chunks per request.
+
+Both models receive identical source snapshots containing each claim, exact supporting quotation, available title, author and DOI, an excerpt of the original chunk, and neighboring chunks when space permits. Each passage carries paper, chunk and page identifiers. The byte limits measure ASCII-escaped JSON scientific context, including quotation and identifiers. They do not include the fixed instructions, request wrapper or model response. If the exact evidence cannot fit, processing fails with a configuration error. Context citations must quote supplied text with matching identifiers. The models independently assess the pair without seeing each other's judgments.
+
+To re-evaluate a completed comparison, call `POST /api/comparisons/{comparison_id}/reevaluate`. This archives the prior assessment and context and queues only that comparison. Then call `POST /api/comparisons/detect` with `{"paper_id":"source-id","comparison_id":"pair:...","limit":1,"retry_failed":false}`. A repeated queue request returns HTTP 409. To retry a failed selected assessment, use the same comparison ID and `retry_failed:true`. Regular detection does not process selected re-evaluations. Context, prompt version and context hash are included in the assessment identity. Changes to context invalidate a saved partial judgment.
 
 English-language cues, vocabulary differences, missing scientific context and bounded retrieval can cause relevant pairs to be missed or unrelated pairs to be shortlisted. Mismatch classification depends on the supplied passages and model judgments. Agreement between models does not establish scientific correctness. Review the original studies and their methods, populations and measurement conditions before interpreting a relationship or potential gap signal. Recorded publication metadata cannot establish whether separately published studies reused the same cohort. Research gap detection has not been fully validated.
 

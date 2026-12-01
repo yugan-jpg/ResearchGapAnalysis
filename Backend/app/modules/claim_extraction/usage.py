@@ -1,7 +1,9 @@
 """In-process, per-model Groq usage accounting and conservative throttling."""
 from collections import defaultdict, deque
 from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import logging
+import math
 import re
 import threading
 import time
@@ -13,14 +15,25 @@ def parse_duration(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        return max(0.0, float(value))
+        seconds = float(value)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     except ValueError:
         pass
     matches = list(re.finditer(r"(\d+(?:\.\d+)?)(ms|h|m|s)", value))
     if not matches or "".join(m.group(0) for m in matches) != value.strip():
         return None
     scale = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
-    return sum(float(m.group(1)) * scale[m.group(2)] for m in matches)
+    seconds = sum(float(m.group(1)) * scale[m.group(2)] for m in matches)
+    return seconds if math.isfinite(seconds) else None
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    if (seconds := parse_duration(value)) is not None or not value:
+        return seconds
+    try:
+        return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
 
 
 class UsageMonitor:
@@ -33,20 +46,35 @@ class UsageMonitor:
         self._state = {}
 
     @contextmanager
-    def slot(self, model, estimated_tokens, settings):
+    def _model_lock(self, model, deadline):
         with self._guard:
             lock = self._locks[model]
-        with lock:
+        if deadline is None:
+            lock.acquire()
+        elif not lock.acquire(timeout=max(0.0, deadline - self.clock())):
+            raise TimeoutError("The generation deadline expired while waiting for the model.")
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @contextmanager
+    def slot(self, model, estimated_tokens, settings, *, deadline=None):
+        with self._model_lock(model, deadline):
             state = self._state.setdefault(model, {"events": deque(), "requests": 0, "reported_tokens": 0, "estimated_tokens": 0})
             is_verifier = model == settings.verifier_model_name
             limit = settings.verifier_tokens_per_minute if is_verifier else settings.llm_tokens_per_minute
+            if deadline is not None and (provider_limit := state.get("token_limit")):
+                limit = min(limit or provider_limit, provider_limit)
             rpm = settings.verifier_requests_per_minute if is_verifier else settings.llm_requests_per_minute
             fraction = settings.groq_rate_safety_fraction
             if limit and estimated_tokens > limit * fraction:
-                raise ValueError("Estimated request exceeds the configured safe per-minute token budget.")
+                raise ValueError("Estimated request exceeds the safe per-minute token budget.")
             waited = 0.0
             while True:
                 now = self.clock()
+                if deadline is not None and now >= deadline:
+                    raise TimeoutError("The generation deadline expired before dispatch.")
                 while state["events"] and now - state["events"][0][0] >= 60:
                     state["events"].popleft()
                 delays = []
@@ -68,6 +96,8 @@ class UsageMonitor:
                 delay = max(delays)
                 if waited + delay > settings.groq_max_throttle_wait_seconds:
                     raise ValueError("Provider quota reset exceeds configured maximum throttle wait.")
+                if deadline is not None and now + delay >= deadline:
+                    raise ValueError("Provider quota will not reset within the generation deadline.")
                 logger.warning("Groq model=%s throttling for %.1fs; local estimate=%s tokens", model, delay, estimated_tokens)
                 self.sleep(delay)
                 waited += delay
@@ -76,9 +106,10 @@ class UsageMonitor:
     def observe(self, model, headers, usage, estimated_tokens):
         state = self._state.setdefault(model, {"events": deque(), "requests": 0, "reported_tokens": 0, "estimated_tokens": 0})
         actual = usage.get("total_tokens") if isinstance(usage, dict) else None
-        used = actual if isinstance(actual, int) and actual >= 0 else estimated_tokens
+        reported = type(actual) is int and actual >= 0
+        used = actual if reported else estimated_tokens
         state["requests"] += 1
-        state["reported_tokens" if actual is not None else "estimated_tokens"] += used
+        state["reported_tokens" if reported else "estimated_tokens"] += used
         state["events"].append((self.clock(), used))
         def integer(name):
             try:
@@ -91,20 +122,22 @@ class UsageMonitor:
         total_tokens = integer("x-ratelimit-limit-tokens")
         reset_requests = parse_duration(headers.get("x-ratelimit-reset-requests"))
         reset_tokens = parse_duration(headers.get("x-ratelimit-reset-tokens"))
-        state["remaining_tokens"] = remaining_tokens
-        state["token_reset_at"] = self.clock() + (reset_tokens or 0)
-        state["token_limit"] = total_tokens
-        state["remaining_requests"] = remaining_requests
-        state["request_reset_at"] = self.clock() + (reset_requests or 0)
-        retry_after = parse_duration(headers.get("retry-after"))
+        if remaining_tokens is not None and reset_tokens is not None:
+            state["remaining_tokens"] = remaining_tokens
+            state["token_reset_at"] = self.clock() + reset_tokens
+        if total_tokens and total_tokens > 0:
+            state["token_limit"] = total_tokens
+        if remaining_requests is not None and reset_requests is not None:
+            state["remaining_requests"] = remaining_requests
+            state["request_reset_at"] = self.clock() + reset_requests
+        retry_after = parse_retry_after(headers.get("retry-after"))
         if retry_after is not None:
             state["retry_after_at"] = self.clock() + retry_after
         logger.info(
             "Groq model=%s local_requests=%d provider_reported_tokens=%d locally_estimated_tokens=%d; provider daily_requests_remaining=%s "
             "minute_tokens_remaining=%s request_reset=%s token_reset=%s",
             model, state["requests"], state["reported_tokens"], state["estimated_tokens"],
-            remaining_requests, remaining_tokens, headers.get("x-ratelimit-reset-requests"),
-            headers.get("x-ratelimit-reset-tokens"),
+            remaining_requests, remaining_tokens, reset_requests, reset_tokens,
         )
         for label, remaining, total in (("daily requests", remaining_requests, total_requests),
                                         ("minute tokens", remaining_tokens, total_tokens)):

@@ -16,6 +16,7 @@ A research-intelligence application that processes scientific papers, verifies e
 - Evidence-linked claim extraction, verification, and duplicate handling
 - Semantic search and cross-paper claim comparison
 - Scientific relationship classification and potential mismatch signals
+- Reviewable research gap candidates from verified comparisons or documented limitations, with preliminary feasibility assessments
 
 ## Setup and run
 

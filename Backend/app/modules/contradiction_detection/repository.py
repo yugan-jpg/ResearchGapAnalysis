@@ -182,21 +182,28 @@ class ComparisonRepository:
             results.append(bool(valid))
         return results
 
-    def eligible_comparisons(self, *, provenance_mode="genuine", skip=0, limit=100):
-        """Select current verified relationships, with explicit research or test provenance."""
+    def eligible_comparisons(self, *, provenance_mode="genuine", skip=0, limit=100, comparison_ids=None,
+                             stale_ids=None):
+        """Select current verified relationships. Optionally report stale rows within the requested provenance."""
         if provenance_mode not in {"genuine", "synthetic"}:
             raise ValueError("Invalid paper provenance mode.")
         if skip < 0 or limit < 1:
             raise ValueError("Invalid comparison page.")
         query = {"comparison_id": {"$exists": True}, "processing_status": "completed",
-                 "verification_status": "verified"}
+                 "verification_status": "verified", "relationship": {"$ne": "insufficient_evidence"}}
+        if comparison_ids is not None:
+            query["comparison_id"] = {"$in": list(comparison_ids)}
         # Page over database records so ineligible rows cannot hide later results.
         eligible = []
         for row in self.collection.find(query).sort("_id", 1):
             papers = list(self.database.papers.find(
                 {"paper_id": {"$in": row["paper_ids"]}, "provenance": provenance_mode}, {"paper_id": 1},
             ))
-            if len(papers) != 2 or not self.sources_current(row):
+            if len(papers) != 2:
+                continue
+            if not self.sources_current(row):
+                if stale_ids is not None:
+                    stale_ids.add(row["comparison_id"])
                 continue
             try:
                 context = ComparisonContext.model_validate(row["context"])

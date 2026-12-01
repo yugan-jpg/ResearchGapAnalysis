@@ -64,6 +64,11 @@ class Settings(BaseSettings):
     comparison_detection_limit: int = Field(default=2, ge=1, le=25)
     comparison_context_side_bytes: int = Field(default=10000, ge=1000, le=50000)
     comparison_context_total_bytes: int = Field(default=20000, ge=2000, le=100000)
+    gap_max_comparisons: int = Field(default=3, ge=1, le=10)
+    gap_max_candidates: int = Field(default=3, ge=1, le=10)
+    gap_max_evidence_bytes: int = Field(default=30000, ge=4000, le=100000)
+    gap_generation_max_completion_tokens: int | None = Field(default=None, ge=1, le=16384)
+    gap_generation_timeout_seconds: int = Field(default=180, ge=1, le=600)
 
 
 @lru_cache

@@ -13,9 +13,18 @@ class LLMTimeoutError(ClaimExtractionError):
 class LLMRateLimitError(ClaimExtractionError):
     """The hosted LLM provider rejected the request due to rate limiting."""
 
+    def __init__(self, message: str, *, retryable: bool = False, retry_after: float | None = None):
+        super().__init__(message)
+        self.retryable = retryable
+        self.retry_after = retry_after
+
 
 class LLMProviderError(ClaimExtractionError):
     """The hosted LLM provider returned an unavailable or invalid response."""
+
+
+class LLMTransientProviderError(LLMProviderError):
+    """A transport failure or provider 5xx response that can be retried."""
 
 
 class LLMAuthenticationError(LLMProviderError):

@@ -12,6 +12,7 @@ Python, FastAPI, MongoDB Atlas, PyMongo, PyMuPDF, Sentence Transformers (`all-Mi
 - Claim extraction, independent verification, and source provenance
 - Semantic search, trusted-claim selection, and duplicate handling
 - Cross-paper similarity, relationship classification, and potential mismatch signals
+- Evidence-linked, unverified gap candidates and preliminary feasibility assessments
 
 ## Setup and run
 
@@ -64,6 +65,19 @@ For synthetic fixtures, set `evidence_mode` to `synthetic` in both `/api/compari
 | POST | `/api/comparisons/detect` |
 | GET | `/api/comparisons` |
 | POST | `/api/comparisons/{comparison_id}/reevaluate` |
+| POST | `/api/research-gaps/generate` |
+| GET | `/api/research-gaps` |
+| GET | `/api/research-gaps/{gap_id}` |
+| POST | `/api/research-gaps/{gap_id}/assess` |
+| GET | `/api/research-gaps/{gap_id}/assessments` |
+
+Gap generation defaults to the comparison pathway with `comparison_ids`. For `discovery_pathway: "limitation"`, supply one to six independently verified `claim_refs` (each with `paper_id` and `claim_id`) from the same provenance mode, including a limitation, uncertainty, or future-research anchor. A source passage can qualify a question, but only a trusted claim can anchor it. Either pathway may return zero candidates. Feasibility assessment uses the same endpoint for both.
+
+The configured primary model is shared. `GAP_MAX_COMPARISONS`, `GAP_MAX_CANDIDATES`, and `GAP_MAX_EVIDENCE_BYTES` bound requests. Optional `GAP_GENERATION_MAX_COMPLETION_TOKENS=4096` applies only to gap generation and requires enough account quota for input plus output. When omitted, Groq controls the completion limit. `GAP_GENERATION_TIMEOUT_SECONDS` bounds provider waits and retries (default 180). Use `provenance_mode: "synthetic"` for isolated testing. Generated interpretations and feasibility estimates require scientific review. Use only current evidence.
+
+Gap generation includes verified context within the evidence budget. The response `outcome` distinguishes fresh results from reused results, including valid empty results. After a prompt version or model payload change, submit the same request for a fresh run. Earlier runs remain available for audit. Check `X-Evidence-Outcome` on evidence conflicts and `X-Validation-Outcome` on rejected model responses.
+
+Current assessments cannot confirm data access, funding, equipment or approvals from paper quotations, so they do not issue an unconditional `feasible` result. Exact normalized questions are deduplicated for identical evidence; paraphrases and different evidence sets still require review.
 
 ## Testing
 

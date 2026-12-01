@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 import random
@@ -17,9 +18,10 @@ from app.modules.claim_extraction.errors import (
     LLMProviderError,
     LLMRateLimitError,
     LLMTimeoutError,
+    LLMTransientProviderError,
 )
 from app.schemas.claims import LLMClaimPayload
-from app.modules.claim_extraction.usage import usage_monitor
+from app.modules.claim_extraction.usage import parse_retry_after, usage_monitor
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -45,6 +47,23 @@ def strict_response_format(model, name):
     return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
 
 
+def structured_payload(model_name, messages, response_format, *, max_completion_tokens=None):
+    payload = {"model": model_name, "temperature": 0, "messages": messages, "response_format": response_format}
+    if max_completion_tokens is not None:
+        payload["max_completion_tokens"] = max_completion_tokens
+    return payload
+
+
+def request_token_estimate(payload, fallback_output_tokens):
+    input_estimate = math.ceil(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) / 3)
+    return input_estimate + payload.get("max_completion_tokens", fallback_output_tokens)
+
+
+async def _post_with_timeout(url, headers, payload, timeout):
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        return await asyncio.wait_for(client.post(url, headers=headers, json=payload), timeout)
+
+
 class HttpClient(Protocol):
     def post(self, url: str, **kwargs: Any) -> httpx.Response: ...
 
@@ -61,18 +80,18 @@ class QwenClaimClient:
         self._http_client = http_client
         self._sleep = sleep
 
-    def structured_completion(self, messages: list[dict[str, str]], response_format: dict) -> str:
+    def structured_completion(self, messages: list[dict[str, str]], response_format: dict, *,
+                              max_completion_tokens: int | None = None, deadline: float | None = None) -> str:
         """Request a structured chat message using the shared monitored transport."""
         self._validate_configuration()
+        payload = structured_payload(self.settings.llm_model_name, messages, response_format,
+                                     max_completion_tokens=max_completion_tokens)
         try:
-            body = self._request({
-                "model": self.settings.llm_model_name,
-                "temperature": 0,
-                "messages": messages,
-                "response_format": response_format,
-            })
-        except ClaimResponseValidationError:
-            logger.warning("Comparison validation stage=response_envelope_json")
+            # Gap generation owns a shared attempt budget across all failure types.
+            body = self._request(payload) if deadline is None else self._request(payload, deadline=deadline)
+        except ClaimResponseValidationError as error:
+            stage = "provider_json_validate_failed" if error.reason == "provider_json_validate_failed" else "response_envelope_json"
+            logger.warning("Structured validation stage=%s", stage)
             raise
         choices = body.get("choices")
         choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
@@ -81,9 +100,11 @@ class QwenClaimClient:
         usage = body.get("usage")
         tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
         tokens = tokens if type(tokens) is int and tokens >= 0 else "unavailable"
-        logger.info("Structured comparison response finish_reason=%s completion_tokens=%s", finish, tokens)
+        logger.info("Structured model response finish_reason=%s completion_tokens=%s", finish, tokens)
         if finish == "length":
-            raise ComparisonResponseError("The comparison response was truncated.", "truncated_response")
+            raise ComparisonResponseError("The structured response was truncated.", "truncated_response")
+        if finish in {"content_filter", "tool_calls"}:
+            raise ClaimResponseValidationError("The provider did not complete the structured response.")
         try:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
@@ -147,24 +168,33 @@ class QwenClaimClient:
                 }]
                 self._sleep(min(2 ** attempt, 8))
 
-    def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _request(self, payload: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
         key = self.settings.llm_api_key.get_secret_value()
         auth_value = f"{self.settings.llm_api_auth_prefix.strip()} {key}".strip()
         headers[self.settings.llm_api_auth_header] = auth_value
         model = str(payload.get("model", self.settings.llm_model_name))
-        estimate = math.ceil(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) / 3) + self.settings.groq_estimated_output_tokens
+        estimate = request_token_estimate(payload, self.settings.groq_estimated_output_tokens)
+        retries = self.settings.llm_max_retries if deadline is None else 0
 
-        for attempt in range(self.settings.llm_max_retries + 1):
+        for attempt in range(retries + 1):
             try:
-                with usage_monitor.slot(model, estimate, self.settings):
+                with usage_monitor.slot(model, estimate, self.settings, deadline=deadline):
+                    timeout = self.settings.llm_timeout_seconds
+                    if deadline is not None:
+                        timeout = min(timeout, deadline - time.monotonic())
+                        if timeout <= 0:
+                            raise TimeoutError("Gap generation deadline elapsed.")
                     try:
                         if self._http_client is not None:
-                            response = self._http_client.post(self.settings.llm_api_url, headers=headers, json=payload, timeout=self.settings.llm_timeout_seconds)
+                            response = self._http_client.post(self.settings.llm_api_url, headers=headers,
+                                                              json=payload, timeout=timeout)
+                        elif deadline is not None:
+                            response = asyncio.run(_post_with_timeout(self.settings.llm_api_url, headers, payload, timeout))
                         else:
-                            with httpx.Client(timeout=self.settings.llm_timeout_seconds) as client:
+                            with httpx.Client(timeout=timeout) as client:
                                 response = client.post(self.settings.llm_api_url, headers=headers, json=payload)
-                    except httpx.HTTPError:
+                    except (httpx.HTTPError, TimeoutError):
                         usage_monitor.observe(model, {}, None, estimate)
                         raise
                     try:
@@ -172,42 +202,47 @@ class QwenClaimClient:
                     except ValueError:
                         body = None
                     usage_monitor.observe(model, response.headers, body.get("usage") if isinstance(body, dict) else None, estimate)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("Gap generation deadline elapsed.")
             except ValueError as error:
                 raise LLMRateLimitError(str(error)) from error
-            except httpx.TimeoutException as error:
-                if attempt < self.settings.llm_max_retries:
-                    logger.warning("Groq model=%s timed out; retry %d of %d", model, attempt + 1, self.settings.llm_max_retries)
+            except (httpx.TimeoutException, TimeoutError) as error:
+                if attempt < retries:
+                    logger.warning("Groq model=%s timed out; retry %d of %d", model, attempt + 1, retries)
                     self._sleep(2**attempt + random.uniform(0, 0.5))
                     continue
                 raise LLMTimeoutError("The claim extraction provider timed out. Please try again.") from error
             except httpx.HTTPError as error:
-                if attempt < self.settings.llm_max_retries:
-                    logger.warning("Groq model=%s transport unavailable; retry %d of %d", model, attempt + 1, self.settings.llm_max_retries)
+                if attempt < retries:
+                    logger.warning("Groq model=%s transport unavailable; retry %d of %d", model, attempt + 1, retries)
                     self._sleep(2**attempt + random.uniform(0, 0.5))
                     continue
-                raise LLMProviderError("The claim extraction provider could not be reached.") from error
+                raise LLMTransientProviderError("The model provider could not be reached.") from error
 
             if response.status_code == 429:
-                if attempt < self.settings.llm_max_retries:
-                    logger.warning("Groq model=%s rate limited; retry %d of %d", model, attempt + 1, self.settings.llm_max_retries)
-                    retry_after = response.headers.get("retry-after")
-                    try:
-                        delay = float(retry_after) if retry_after else 2**attempt
-                    except ValueError:
-                        delay = 2**attempt
+                retry_after = parse_retry_after(response.headers.get("retry-after"))
+                if attempt < retries:
+                    logger.warning("Groq model=%s rate limited; retry %d of %d", model, attempt + 1, retries)
+                    delay = retry_after if retry_after is not None else 2**attempt
                     if delay > self.settings.groq_max_throttle_wait_seconds:
                         raise LLMRateLimitError("The provider requested a retry later. Please try again later.")
                     self._sleep(max(0, delay) + random.uniform(0, 0.5))
                     continue
-                raise LLMRateLimitError("The claim extraction provider is rate limiting requests. Please try again later.")
+                raise LLMRateLimitError("The model provider is rate limiting requests. Please try again later.",
+                                        retryable=True, retry_after=retry_after)
             if response.status_code >= 500:
-                if attempt < self.settings.llm_max_retries:
-                    logger.warning("Groq model=%s provider unavailable; retry %d of %d", model, attempt + 1, self.settings.llm_max_retries)
+                if attempt < retries:
+                    logger.warning("Groq model=%s provider unavailable; retry %d of %d", model, attempt + 1, retries)
                     self._sleep(2**attempt + random.uniform(0, 0.5))
                     continue
-                raise LLMProviderError("The claim extraction provider is unavailable. Please try again later.")
+                raise LLMTransientProviderError("The model provider is unavailable. Please try again later.")
             if response.status_code in (401, 403):
                 raise LLMAuthenticationError("The provider rejected authentication or model access.")
+            if response.status_code == 400 and deadline is not None and isinstance(body, dict):
+                error = body.get("error")
+                if isinstance(error, dict) and error.get("code") == "json_validate_failed":
+                    raise ClaimResponseValidationError("The provider could not produce schema-valid output.",
+                                                       "provider_json_validate_failed")
             if response.status_code >= 400:
                 raise LLMProviderError("The claim extraction provider rejected the request. Check its endpoint, model, and credentials.")
             if not isinstance(body, dict):

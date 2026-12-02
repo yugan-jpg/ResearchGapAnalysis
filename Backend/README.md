@@ -68,16 +68,17 @@ For synthetic fixtures, set `evidence_mode` to `synthetic` in both `/api/compari
 | POST | `/api/research-gaps/generate` |
 | GET | `/api/research-gaps` |
 | GET | `/api/research-gaps/{gap_id}` |
+| GET | `/api/research-gaps/{gap_id}/deduplication` |
 | POST | `/api/research-gaps/{gap_id}/assess` |
 | GET | `/api/research-gaps/{gap_id}/assessments` |
 
 Gap generation defaults to the comparison pathway with `comparison_ids`. For `discovery_pathway: "limitation"`, supply one to six independently verified `claim_refs` (each with `paper_id` and `claim_id`) from the same provenance mode, including a limitation, uncertainty, or future-research anchor. A source passage can qualify a question, but only a trusted claim can anchor it. Either pathway may return zero candidates. Feasibility assessment uses the same endpoint for both.
 
-The configured primary model is shared. `GAP_MAX_COMPARISONS`, `GAP_MAX_CANDIDATES`, and `GAP_MAX_EVIDENCE_BYTES` bound requests. Optional `GAP_GENERATION_MAX_COMPLETION_TOKENS=4096` applies only to gap generation and requires enough account quota for input plus output. When omitted, Groq controls the completion limit. `GAP_GENERATION_TIMEOUT_SECONDS` bounds provider waits and retries (default 180). Use `provenance_mode: "synthetic"` for isolated testing. Generated interpretations and feasibility estimates require scientific review. Use only current evidence.
+The provisional gap-generation settings in `.env.example` use `GAP_GENERATION_MODEL_NAME=openai/gpt-oss-120b`, `GAP_GENERATION_REASONING_EFFORT=medium`, and `GAP_GENERATION_MAX_COMPLETION_TOKENS=4096` for both pathways. Omit the model override to use `LLM_MODEL_NAME`. Omit the reasoning or completion setting to use the provider default. Allow quota for input plus output, including verification requests that share the same model. `GAP_MAX_CANDIDATES` defaults to three and `GAP_GENERATION_TIMEOUT_SECONDS` defaults to 180. Use `provenance_mode: "synthetic"` for isolated testing. Candidates and feasibility estimates require scientific review. Use only current evidence.
 
 Gap generation includes verified context within the evidence budget. The response `outcome` distinguishes fresh results from reused results, including valid empty results. After a prompt version or model payload change, submit the same request for a fresh run. Earlier runs remain available for audit. Check `X-Evidence-Outcome` on evidence conflicts and `X-Validation-Outcome` on rejected model responses.
 
-Current assessments cannot confirm data access, funding, equipment or approvals from paper quotations, so they do not issue an unconditional `feasible` result. Exact normalized questions are deduplicated for identical evidence; paraphrases and different evidence sets still require review.
+Current feasibility assessments disclose unverified requirements and return preliminary verdicts. Candidate deduplication is an on-demand check of current records in the same provenance mode. Set `scope` to `same_run`, `other_runs`, or `all`, and pass `next_after` as `after` for the next page. The local encoder and question scope checks classify exact wording, potential paraphrases, related questions, and distinct questions. Potential matches require scientific review. The check preserves candidates and assessments and uses no LLM or Atlas vector index. Optional thresholds are `GAP_DEDUP_RELATED_THRESHOLD=0.72` and `GAP_DEDUP_POTENTIAL_THRESHOLD=0.88`. The initializer can add the ordinary `gap_provenance_cursor` index to speed up pagination. Existing records require no migration or embedding backfill.
 
 ## Testing
 

@@ -22,31 +22,73 @@ class DuplicateCandidates(ValueError):
     """The model returned more than one candidate for the same normalized question."""
 
 
+class ScientificValidationError(ValueError):
+    """A domain rule with a fixed identifier and model-safe guidance."""
+
+    def __init__(self, code, guidance):
+        super().__init__(code)
+        self.code = code
+        self.guidance = guidance
+
+
+def _schema_diagnostics(issues, response_format):
+    schema = response_format["json_schema"]["schema"]
+    fields = {field for node in (schema, *schema.get("$defs", {}).values()) for field in node.get("properties", {})}
+    details = []
+    for issue in issues[:5]:
+        parts = [str(part) if isinstance(part, int) or part in fields else "<field>" for part in issue["loc"]]
+        details.append(f"{'.'.join(parts) or '<root>'} ({issue['type']})")
+    return "; ".join(details)
+
+
 def structured_messages(instructions, payload):
     return [{"role": "system", "content": instructions},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
 
 
+def generation_parameters(settings):
+    """Share the effective provider settings between dispatch and cache identity."""
+    return {
+        "model_name": settings.gap_generation_model_name or settings.llm_model_name,
+        "reasoning_effort": settings.gap_generation_reasoning_effort,
+        "max_completion_tokens": settings.gap_generation_max_completion_tokens,
+    }
+
+
 def structured(client: QwenClaimClient, settings, model, name, instructions, payload, validate, sleep=time.sleep,
-               *, generation=False, clock=time.monotonic):
+               *, generation=False, assessment_timeout_seconds=None, clock=time.monotonic):
     messages = structured_messages(instructions, payload)
     response_format = strict_response_format(model, name)
     options = {}
     deadline = None
     validation_failures = 0
-    attempts = settings.verifier_malformed_retries + 1
+    assessment = assessment_timeout_seconds is not None
+    validation_retries = settings.verifier_malformed_retries
+    attempts = validation_retries + 1
+    deadline_message = "The feasibility assessment deadline elapsed." if assessment else "The gap generation deadline elapsed."
     if generation:
         attempts = settings.llm_max_retries + 1
         deadline = clock() + settings.gap_generation_timeout_seconds
-        options = {"deadline": deadline, "max_completion_tokens": settings.gap_generation_max_completion_tokens}
+        options = {"deadline": deadline, **generation_parameters(settings)}
+    elif assessment:
+        attempts = min(settings.llm_max_retries + 1, 3)
+        validation_retries = min(validation_retries, 1)
+        deadline = clock() + assessment_timeout_seconds
+        options = {"deadline": deadline}
     for attempt in range(attempts):
         if deadline is not None and clock() >= deadline:
-            raise LLMTimeoutError("The gap generation deadline elapsed.")
+            raise LLMTimeoutError(deadline_message)
         candidate_count = None
+        detail = ""
+        guidance = ""
         try:
             raw = client.structured_completion(messages, response_format, **options)
         except (LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError) as error:
-            if not generation or attempt + 1 >= attempts or (isinstance(error, LLMRateLimitError) and not error.retryable):
+            if assessment:
+                logger.warning("Assessment provider failure task=%s type=%s attempt=%d/%d",
+                               name, type(error).__name__, attempt + 1, attempts)
+            if (deadline is None or attempt + 1 >= attempts or (assessment and validation_failures)
+                    or (isinstance(error, LLMRateLimitError) and not error.retryable)):
                 raise
             # The monitor already schedules against Retry-After and the quota reset.
             retry_after = error.retry_after if isinstance(error, LLMRateLimitError) else None
@@ -54,7 +96,7 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
             if (retry_after is not None and retry_after > settings.groq_max_throttle_wait_seconds
                     or clock() + (retry_after if retry_after is not None else delay) >= deadline):
                 raise
-            logger.warning("Gap provider retry task=%s failure=%s next_attempt=%d/%d", name, type(error).__name__,
+            logger.warning("Structured provider retry task=%s failure=%s next_attempt=%d/%d", name, type(error).__name__,
                            attempt + 2, attempts)
             if delay:
                 sleep(delay)
@@ -65,8 +107,11 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
             try:
                 result = model.model_validate_json(raw)
             except ValidationError as error:
-                reason = ("malformed_provider_response" if any(issue["type"] == "json_invalid" for issue in error.errors())
+                issues = error.errors(include_input=False, include_context=False, include_url=False)
+                reason = ("malformed_provider_response" if any(issue["type"] == "json_invalid" for issue in issues)
                           else "response_schema_rejected")
+                if assessment:
+                    detail = _schema_diagnostics(issues, response_format)
             else:
                 candidates = getattr(result, "candidates", None)
                 candidate_count = len(candidates) if candidates is not None else None
@@ -74,23 +119,32 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
                     validate(result)
                 except DuplicateCandidates:
                     reason = "duplicate_candidates"
+                except ScientificValidationError as error:
+                    reason = "scientific_validation_rejected"
+                    detail, guidance = error.code, error.guidance
                 except ValueError:
                     reason = "candidate_validation_rejected"
                 else:
                     if deadline is not None and clock() >= deadline:
-                        raise LLMTimeoutError("The gap generation deadline elapsed.")
+                        raise LLMTimeoutError(deadline_message)
                     return result
         logger.warning("Structured response rejected task=%s reason=%s attempt=%d parsed_candidates=%s",
                        name, reason, attempt + 1, candidate_count)
+        if assessment and detail:
+            logger.warning("Feasibility validation task=%s attempt=%d details=%s", name, attempt + 1, detail)
         validation_failures += 1
         delay = min(2 ** attempt, 8)
-        if (attempt + 1 >= attempts or validation_failures > settings.verifier_malformed_retries
+        if (attempt + 1 >= attempts or validation_failures > validation_retries
                 or (deadline is not None and clock() + delay >= deadline)):
             raise ClaimResponseValidationError("The provider returned an invalid or unsupported structured response.",
                                                reason) from None
         correction = ("The previous response was incomplete. Return shorter JSON within the completion budget."
                       if reason == "truncated_response" else
                       "The previous response was invalid. Return the required schema and only supplied evidence references.")
+        if assessment:
+            correction = f"{correction} Validation issue: {detail or reason}."
+            if guidance:
+                correction = f"{correction} {guidance}"
         messages = messages[:2] + [{"role": "user", "content":
                                    correction}]
         sleep(delay)

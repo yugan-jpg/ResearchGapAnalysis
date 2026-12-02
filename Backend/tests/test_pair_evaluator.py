@@ -64,13 +64,16 @@ def isolated_quota(monkeypatch):
 
 def test_models_independently_compare_evidence_and_use_shared_transport():
     result = judgment()
-    client, fake = evaluator([result, result])
+    client, fake = evaluator([result, result], gap_generation_model_name="openai/gpt-oss-120b",
+                             gap_generation_reasoning_effort="medium", gap_generation_max_completion_tokens=4096)
     candidate = pair()
     assert client.classify(candidate).relationship == "direct_contradiction"
     assert client.verify(candidate).relationship == "direct_contradiction"
     primary, secondary = fake.requests
     assert primary["model"] == "pair-test-primary"
     assert secondary["model"] == "pair-test-secondary"
+    for request in (primary, secondary):
+        assert "reasoning_effort" not in request and "max_completion_tokens" not in request
     assert primary["response_format"]["json_schema"]["strict"] is True
     assert secondary["response_format"]["json_schema"]["strict"] is True
     assert primary["messages"] == secondary["messages"]

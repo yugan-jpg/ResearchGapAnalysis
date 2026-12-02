@@ -47,10 +47,12 @@ def strict_response_format(model, name):
     return {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}
 
 
-def structured_payload(model_name, messages, response_format, *, max_completion_tokens=None):
+def structured_payload(model_name, messages, response_format, *, max_completion_tokens=None, reasoning_effort=None):
     payload = {"model": model_name, "temperature": 0, "messages": messages, "response_format": response_format}
     if max_completion_tokens is not None:
         payload["max_completion_tokens"] = max_completion_tokens
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
     return payload
 
 
@@ -81,13 +83,15 @@ class QwenClaimClient:
         self._sleep = sleep
 
     def structured_completion(self, messages: list[dict[str, str]], response_format: dict, *,
-                              max_completion_tokens: int | None = None, deadline: float | None = None) -> str:
+                              max_completion_tokens: int | None = None, deadline: float | None = None,
+                              model_name: str | None = None, reasoning_effort: str | None = None) -> str:
         """Request a structured chat message using the shared monitored transport."""
-        self._validate_configuration()
-        payload = structured_payload(self.settings.llm_model_name, messages, response_format,
-                                     max_completion_tokens=max_completion_tokens)
+        model_name = model_name or self.settings.llm_model_name
+        self._validate_configuration(model_name)
+        payload = structured_payload(model_name, messages, response_format,
+                                     max_completion_tokens=max_completion_tokens, reasoning_effort=reasoning_effort)
         try:
-            # Gap generation owns a shared attempt budget across all failure types.
+            # Bounded structured tasks own their attempts across all failure types.
             body = self._request(payload) if deadline is None else self._request(payload, deadline=deadline)
         except ClaimResponseValidationError as error:
             stage = "provider_json_validate_failed" if error.reason == "provider_json_validate_failed" else "response_envelope_json"
@@ -184,7 +188,7 @@ class QwenClaimClient:
                     if deadline is not None:
                         timeout = min(timeout, deadline - time.monotonic())
                         if timeout <= 0:
-                            raise TimeoutError("Gap generation deadline elapsed.")
+                            raise TimeoutError("Structured request deadline elapsed.")
                     try:
                         if self._http_client is not None:
                             response = self._http_client.post(self.settings.llm_api_url, headers=headers,
@@ -203,7 +207,7 @@ class QwenClaimClient:
                         body = None
                     usage_monitor.observe(model, response.headers, body.get("usage") if isinstance(body, dict) else None, estimate)
                     if deadline is not None and time.monotonic() >= deadline:
-                        raise TimeoutError("Gap generation deadline elapsed.")
+                        raise TimeoutError("Structured request deadline elapsed.")
             except ValueError as error:
                 raise LLMRateLimitError(str(error)) from error
             except (httpx.TimeoutException, TimeoutError) as error:
@@ -277,8 +281,9 @@ class QwenClaimClient:
             raise ClaimResponseValidationError("The claim extraction provider exceeded the configured claim limit.")
         return claims
 
-    def _validate_configuration(self) -> None:
-        if not self.settings.llm_api_url or not self.settings.llm_model_name or not self.settings.llm_api_key.get_secret_value():
+    def _validate_configuration(self, model_name: str | None = None) -> None:
+        if (not self.settings.llm_api_url or not (model_name or self.settings.llm_model_name)
+                or not self.settings.llm_api_key.get_secret_value()):
             raise LLMConfigurationError(
                 "Claim extraction is not configured. Set LLM_API_URL, LLM_MODEL_NAME, and LLM_API_KEY before extracting claims."
             )

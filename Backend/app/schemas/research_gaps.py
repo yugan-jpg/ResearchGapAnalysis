@@ -4,12 +4,15 @@ from enum import Enum
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic_core import PydanticCustomError
 from typing import Annotated
 
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 Mode = Literal["genuine", "synthetic"]
 DiscoveryPathway = Literal["comparison", "limitation"]
+GapDedupScope = Literal["all", "same_run", "other_runs"]
+GapQuestionRelation = Literal["exact_duplicate", "potential_semantic_duplicate", "related", "distinct"]
 MAX_LIMITATION_CLAIMS = 6
 
 
@@ -213,6 +216,25 @@ class GapList(BaseModel):
     limit: int
 
 
+class GapDedupMatch(BaseModel):
+    gap_id: str
+    research_question: str
+    same_generation_run: bool
+    relation: GapQuestionRelation
+    cosine_similarity: float = Field(ge=-1, le=1)
+
+
+class GapDeduplication(BaseModel):
+    gap_id: str
+    provenance_mode: Mode
+    embedding_model_name: str
+    related_threshold: float
+    potential_threshold: float
+    matches: list[GapDedupMatch]
+    skipped_unavailable: int
+    next_after: str | None
+
+
 class Dimension(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["evidence_supported", "assumption", "unknown"]
@@ -222,7 +244,7 @@ class Dimension(BaseModel):
     @model_validator(mode="after")
     def evidence_needed(self):
         if self.status == "evidence_supported" and not self.evidence_refs:
-            raise ValueError("Evidence-supported observations require source references.")
+            raise PydanticCustomError("feasibility_citation_required", "Evidence-supported observations require source references.")
         return self
 
 
@@ -254,10 +276,29 @@ class ProposedFeasibility(BaseModel):
         if self.classification == "feasible" and (self.unknown_requirements or any(
             dimension.status != "evidence_supported" for dimension in self.dimensions.__dict__.values()
         )):
-            raise ValueError("Unverified requirements require a conditional or more cautious classification.")
+            raise PydanticCustomError("feasibility_unverified_requirements", "Unverified requirements require a cautious classification.")
         if any(d.status == "unknown" for d in self.dimensions.__dict__.values()) and not self.unknown_requirements:
-            raise ValueError("Unknown requirements must be disclosed.")
+            raise PydanticCustomError("feasibility_unknowns_required", "Unknown requirements must be disclosed.")
         return self
+
+
+class OperationalDimension(Dimension):
+    status: Literal["assumption", "unknown"]
+
+
+class FeasibilityDimensions(Dimensions):
+    data_availability: OperationalDimension
+    technical_requirements: OperationalDimension
+    resources: OperationalDimension
+    ethics: OperationalDimension
+
+
+class FeasibilityModelOutput(ProposedFeasibility):
+    """Constrain new responses without changing the schema used to read saved assessments."""
+
+    dimensions: FeasibilityDimensions
+    unknown_requirements: list[ShortText] = Field(min_length=1, max_length=12)
+    classification: Literal["conditionally_feasible", "low_feasibility", "insufficient_information"]
 
 
 class FeasibilityRequest(BaseModel):

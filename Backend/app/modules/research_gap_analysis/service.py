@@ -10,7 +10,8 @@ from app.modules.contradiction_detection.repository import _digest
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, select_evidence
 from app.modules.research_gap_analysis.jobs import acquire, failure_reason, finish
 from app.modules.research_gap_analysis import limitation
-from app.modules.research_gap_analysis.llm import DuplicateCandidates, SCIENTIFIC_GROUNDING, structured, structured_messages
+from app.modules.research_gap_analysis.llm import (DuplicateCandidates, SCIENTIFIC_GROUNDING, generation_parameters,
+                                                   structured, structured_messages)
 from app.schemas.research_gaps import ClaimReference, GapRecord, ProposedGaps, ProposedLimitationGaps
 
 logger = logging.getLogger("uvicorn.error").getChild("research_gaps")
@@ -136,9 +137,9 @@ class GapService:
                         error.reason, discovery_pathway, len(evidence_ids), mode)
             raise
         # Cache by provider input. Evidence fingerprints remain independent of generation settings.
-        wire = structured_payload(self.settings.llm_model_name, structured_messages(instructions, payload),
-                                  strict_response_format(schema, task),
-                                  max_completion_tokens=self.settings.gap_generation_max_completion_tokens)
+        wire = structured_payload(messages=structured_messages(instructions, payload),
+                                  response_format=strict_response_format(schema, task),
+                                  **generation_parameters(self.settings))
         key = "gapgen:" + _digest([prompt_version, wire])
         comparisons = payload.get("comparisons", [])
         sources = [source for comparison in comparisons for source in comparison["sources"]]
@@ -151,6 +152,7 @@ class GapService:
             "discovery_pathway": discovery_pathway,
             "comparison_ids": sorted(comparison_ids or []),
             "prompt_version": prompt_version,
+            "model_name": wire["model"],
             "claim_reference_count": len(payload["trusted_claims"]) if is_limitation else len(refs),
             "context_passage_count": context_count,
         }
@@ -191,7 +193,7 @@ class GapService:
                     claim_ids=sorted({r["claim_id"] for r in evidence if "claim_id" in r}),
                     paper_ids=sorted({r["paper_id"] for r in evidence}),
                     mismatch_types=sorted({m for c in comparisons for m in c["mismatch_types"]}),
-                    provenance_mode=mode, evidence_fingerprint=fingerprint, generation_key=key, model_name=self.settings.llm_model_name,
+                    provenance_mode=mode, evidence_fingerprint=fingerprint, generation_key=key, model_name=wire["model"],
                     prompt_version=prompt_version, status="candidate", interpretation_status="unverified",
                     novelty_statement=LIMITATION_NOVELTY if is_limitation else NOVELTY,
                     created_at=now, updated_at=now)

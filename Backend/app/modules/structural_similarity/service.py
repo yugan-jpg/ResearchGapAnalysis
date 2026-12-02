@@ -1,14 +1,13 @@
 """Bounded chunk retrieval followed by claim-level cosine and structural screening."""
 
-import math
 import re
 
 from app.core.config import Settings
 from app.db.vector_index import require_vector_index
 from app.modules.claim_extraction.selection import same_publication, trusted_claims
-from app.modules.embeddings.errors import EmbeddingModelError, VectorSearchError
+from app.modules.embeddings.errors import VectorSearchError
 from app.modules.embeddings.repository import EmbeddingRepository
-from app.modules.embeddings.service import LocalEmbeddingService
+from app.modules.embeddings.service import LocalEmbeddingService, cosine_similarity
 from app.schemas.comparisons import Candidate, ClaimSource
 
 
@@ -79,14 +78,6 @@ def _shared_attributes(left: dict[str, set[str]], right: dict[str, set[str]]) ->
     if len(claim_terms) < 2 and not claim_terms.intersection(anchors):
         return {}
     return {field: sorted(terms)[:10] for field, terms in common.items() if terms}
-
-
-def _cosine(left: list[float], right: list[float]) -> float:
-    denominator = math.hypot(*left) * math.hypot(*right)
-    if not math.isfinite(denominator) or denominator == 0:
-        raise EmbeddingModelError("The embedding model returned an invalid claim vector.")
-    value = sum(a * b for a, b in zip(left, right, strict=True)) / denominator
-    return max(-1.0, min(1.0, value))
 
 
 def _source(record: dict) -> ClaimSource:
@@ -182,7 +173,7 @@ class StructuralSimilarityService:
                 target_vectors.update((target.claim_id, embedding) for target, embedding in zip(missing, encoded, strict=True))
             ranked = []
             for target, signals in qualified:
-                cosine = _cosine(vector, target_vectors[target.claim_id])
+                cosine = cosine_similarity(vector, target_vectors[target.claim_id])
                 if cosine >= min_similarity:
                     left, right = sorted((source, target), key=lambda item: item.claim_id)
                     ranked.append(Candidate(left=left, right=right, similarity_score=cosine, structural_signals=signals))

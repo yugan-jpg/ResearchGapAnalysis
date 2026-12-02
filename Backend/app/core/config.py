@@ -1,8 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field
-from pydantic import SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIRECTORY = Path(__file__).resolve().parents[2]
@@ -67,8 +67,18 @@ class Settings(BaseSettings):
     gap_max_comparisons: int = Field(default=3, ge=1, le=10)
     gap_max_candidates: int = Field(default=3, ge=1, le=10)
     gap_max_evidence_bytes: int = Field(default=30000, ge=4000, le=100000)
+    gap_generation_model_name: str | None = Field(default=None, min_length=1)
+    gap_generation_reasoning_effort: Literal["none", "default", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     gap_generation_max_completion_tokens: int | None = Field(default=None, ge=1, le=16384)
     gap_generation_timeout_seconds: int = Field(default=180, ge=1, le=600)
+    gap_dedup_related_threshold: float = Field(default=0.72, ge=0, le=1)
+    gap_dedup_potential_threshold: float = Field(default=0.88, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def gap_dedup_threshold_order(self):
+        if self.gap_dedup_related_threshold >= self.gap_dedup_potential_threshold:
+            raise ValueError("The gap deduplication related threshold must be below the potential duplicate threshold.")
+        return self
 
 
 @lru_cache

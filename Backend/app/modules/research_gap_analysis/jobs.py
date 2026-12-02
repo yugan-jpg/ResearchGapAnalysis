@@ -21,6 +21,7 @@ def failure_reason(error):
     if isinstance(error, ClaimResponseValidationError) and error.reason in {
         "malformed_provider_response", "truncated_response", "response_schema_rejected",
         "candidate_validation_rejected", "duplicate_candidates", "provider_json_validate_failed",
+        "scientific_validation_rejected",
     }:
         return error.reason
     for error_type, reason in ((EvidenceUnavailable, "evidence_changed"),
@@ -34,13 +35,15 @@ def failure_reason(error):
     return "internal_failure"
 
 
-def acquire(collection, key, fields, settings, *, generation=False):
+def acquire(collection, key, fields, settings, *, generation=False, timeout_seconds=None):
     now = datetime.now(timezone.utc)
     lease = uuid4().hex
     # Covers bounded provider retries and quota waits; abandoned work can be retried.
     seconds = (settings.llm_max_retries + 1) * (settings.verifier_malformed_retries + 1) * (
         settings.llm_timeout_seconds + 2 * settings.groq_max_throttle_wait_seconds + 20) + 60
-    if generation:
+    if timeout_seconds is not None:
+        seconds = timeout_seconds + 60
+    elif generation:
         seconds = settings.gap_generation_timeout_seconds + 60
     initial = {"_id": key, **fields, "status": "processing", "lease_id": lease,
                "lease_until": now + timedelta(seconds=seconds), "created_at": now, "updated_at": now}

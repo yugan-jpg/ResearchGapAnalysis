@@ -1,4 +1,5 @@
 from functools import lru_cache
+import math
 from typing import Protocol, Sequence
 
 from app.core.config import get_settings
@@ -7,6 +8,14 @@ from app.modules.embeddings.errors import EmbeddingDimensionError, EmbeddingMode
 
 class SentenceEncoder(Protocol):
     def encode(self, sentences: Sequence[str], **kwargs: object) -> object: ...
+
+
+def cosine_similarity(left: list[float], right: list[float]) -> float:
+    denominator = math.hypot(*left) * math.hypot(*right)
+    if not math.isfinite(denominator) or denominator == 0:
+        raise EmbeddingModelError("The embedding model returned an invalid comparison vector.")
+    value = sum(a * b for a, b in zip(left, right, strict=True)) / denominator
+    return max(-1.0, min(1.0, value))
 
 
 class LocalEmbeddingService:

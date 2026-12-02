@@ -9,23 +9,27 @@ import httpx
 import mongomock
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.api.routes import research_gaps as routes
 from app.core.config import Settings
 from app.db.indexes import initialize_database
 from app.main import app
-from app.modules.claim_extraction.errors import ClaimResponseValidationError, LLMProviderError, LLMRateLimitError, LLMTimeoutError
-from app.modules.claim_extraction.llm_client import QwenClaimClient, _post_with_timeout, request_token_estimate
+from app.modules.claim_extraction.errors import (ClaimResponseValidationError, LLMProviderError, LLMRateLimitError,
+    LLMTimeoutError, LLMTransientProviderError)
+from app.modules.claim_extraction.llm_client import QwenClaimClient, _post_with_timeout, request_token_estimate, strict_response_format
 from app.modules.claim_extraction.usage import UsageMonitor, parse_retry_after
 from app.modules.contradiction_detection.context import build_context, context_hash, CONTEXT_VERSION
 from app.modules.contradiction_detection.repository import ComparisonRepository, _digest
-from app.modules.feasibility_checker.service import FeasibilityService
+from app.modules.embeddings.errors import EmbeddingModelError
+from app.modules.feasibility_checker.service import FeasibilityService, INSTRUCTIONS as FEASIBILITY_INSTRUCTIONS, _validate as validate_feasibility
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, select_evidence
+from app.modules.research_gap_analysis.deduplication import normalize_question
 from app.modules.research_gap_analysis.jobs import WorkInProgress, acquire
 from app.modules.research_gap_analysis.llm import structured
 from app.modules.research_gap_analysis.service import GapService
 from app.schemas.comparisons import Candidate, ClaimSource
-from app.schemas.research_gaps import ClaimReference, GapRequest, ProposedFeasibility, ProposedGaps
+from app.schemas.research_gaps import ClaimReference, FeasibilityModelOutput, GapRequest, ProposedFeasibility, ProposedGaps
 
 
 def add_comparison(db, settings, suffix="", mode="genuine", relationship="direct_contradiction", mismatches=None,
@@ -862,7 +866,10 @@ class RecordedTransport:
 
     def post(self, url, *, headers, json, timeout):
         self.requests.append((json, timeout))
-        return next(self.responses)
+        result = next(self.responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 def provider_response(content, finish_reason="stop", **headers):
@@ -890,6 +897,7 @@ def test_completion_budget_applies_only_to_gap_generation(setup, provider_settin
     FeasibilityService(db, settings, client).assess(rows[0].gap_id, "genuine")
     client.extract_claims("p", "c", 1, "Text")
     payload, timeout = transport.requests[0]
+    assert payload["model"] == settings.llm_model_name
     assert ("max_completion_tokens" in payload) == (cap is not None)
     assert payload.get("max_completion_tokens") == cap and "reasoning_effort" not in payload
     assert timeout <= settings.llm_timeout_seconds
@@ -897,6 +905,61 @@ def test_completion_budget_applies_only_to_gap_generation(setup, provider_settin
     assert request_token_estimate(payload, settings.groq_estimated_output_tokens) == input_tokens + (cap or 1024)
     assert all("max_completion_tokens" not in request for request, _ in transport.requests[1:])
     assert monitor._state[settings.llm_model_name]["reported_tokens"] == 60
+
+
+@pytest.mark.parametrize("pathway", ["comparison", "limitation"])
+def test_gap_task_settings_reach_both_pathways_without_changing_other_tasks(setup, limitation_setup, provider_settings, pathway):
+    db, _, comparison_id = setup
+    _, _, claim_refs = limitation_setup
+    settings, monitor = provider_settings
+    settings = settings.model_copy(update={
+        "gap_generation_model_name": "openai/gpt-oss-120b",
+        "gap_generation_reasoning_effort": "medium",
+        "gap_generation_max_completion_tokens": 4096,
+        "verifier_model_name": "openai/gpt-oss-120b",
+    })
+    candidate = limitation_proposal() if pathway == "limitation" else proposal()
+    transport = RecordedTransport(provider_response({"candidates": [candidate]}), provider_response(feasibility()),
+                                   provider_response({"claims": []}))
+    client = QwenClaimClient(settings, transport)
+    service = GapService(db, settings, client)
+    if pathway == "limitation":
+        rows, reused = generate_limitation(service, claim_refs)
+    else:
+        rows, reused = service.generate([comparison_id], "genuine")
+    gap = service.get(rows[0].gap_id, "genuine")
+    assert not reused and gap.current and gap.discovery_pathway == pathway
+    assert gap.model_name == "openai/gpt-oss-120b"
+    assert gap.status == "candidate" and gap.interpretation_status == "unverified"
+    assert db.analysis_runs.find_one({"_id": gap.generation_key})["model_name"] == gap.model_name
+    assessment, _ = FeasibilityService(db, settings, client).assess(gap.gap_id, "genuine")
+    assert assessment.model_name == settings.llm_model_name
+    client.extract_claims("p", "c", 1, "Text")
+    generation, assessment_request, extraction = [request for request, _ in transport.requests]
+    assert (generation["model"], generation["reasoning_effort"], generation["max_completion_tokens"]) == (
+        "openai/gpt-oss-120b", "medium", 4096)
+    assert json.loads(generation["messages"][1]["content"])["maximum_candidates"] == 3
+    for request in (assessment_request, extraction):
+        assert request["model"] == settings.llm_model_name
+        assert "reasoning_effort" not in request and "max_completion_tokens" not in request
+    assert monitor._state[settings.verifier_model_name]["reported_tokens"] == 20
+    assert monitor._state[settings.llm_model_name]["reported_tokens"] == 40
+
+
+@pytest.mark.parametrize("setting,value", [
+    ("gap_generation_model_name", "openai/gpt-oss-120b"),
+    ("gap_generation_reasoning_effort", "medium"),
+])
+def test_gap_model_and_reasoning_changes_bypass_cached_empty_results(setup, setting, value):
+    db, settings, comparison_id = setup
+    fake = FakeClient({"candidates": []})
+    original = GapService(db, settings, fake)
+    assert original.generate([comparison_id], "genuine") == ([], False)
+    modified = GapService(db, settings.model_copy(update={setting: value}), fake)
+    assert modified.generate([comparison_id], "genuine") == ([], False)
+    assert modified.generate([comparison_id], "genuine") == ([], True)
+    assert original.generate([comparison_id], "genuine") == ([], True)
+    assert fake.calls == 2
 
 
 def test_learned_provider_quota_blocks_an_oversize_request(setup, provider_settings):
@@ -986,3 +1049,298 @@ def test_gap_wall_clock_timeout_cancels_open_request(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(delayed), **kwargs))
     with pytest.raises(TimeoutError):
         asyncio.run(_post_with_timeout("https://provider.invalid", {}, {}, 0.01))
+
+
+def test_feasibility_provider_contract_matches_supported_local_verdicts_and_statuses():
+    response_format = strict_response_format(FeasibilityModelOutput, "preliminary_feasibility")["json_schema"]
+    schema = response_format["schema"]
+    assert response_format["strict"] and schema["additionalProperties"] is False
+    assert set(schema["required"]) == set(schema["properties"])
+    verdicts = {"conditionally_feasible", "low_feasibility", "insufficient_information"}
+    assert set(schema["properties"]["classification"]["enum"]) == verdicts
+    defs = schema["$defs"]
+    dimensions = defs["FeasibilityDimensions"]["properties"]
+    operational = {"data_availability", "technical_requirements", "resources", "ethics"}
+    for name, dimension in dimensions.items():
+        statuses = set(defs[dimension["$ref"].split("/")[-1]]["properties"]["status"]["enum"])
+        expected = {"assumption", "unknown"} if name in operational else {"assumption", "unknown", "evidence_supported"}
+        assert statuses == expected
+    local = FeasibilityModelOutput.model_json_schema()["properties"]
+    assert "at least one nonblank item" in FEASIBILITY_INSTRUCTIONS
+    for field in ("datasets", "technical_resources", "obstacles", "ethical_considerations", "unknown_requirements"):
+        assert local[field]["minItems"] == 1 and field in FEASIBILITY_INSTRUCTIONS
+        assert "minItems" not in schema["properties"][field]
+
+
+@pytest.mark.parametrize("field", ["datasets", "technical_resources", "obstacles", "ethical_considerations", "unknown_requirements"])
+def test_feasibility_requires_explicit_nonempty_lists(field):
+    result = feasibility()
+    result[field] = []
+    if field == "unknown_requirements":
+        for dimension in result["dimensions"].values():
+            dimension["status"] = "assumption"
+    with pytest.raises(ValidationError) as error:
+        FeasibilityModelOutput.model_validate(result)
+    assert any(e["loc"] == (field,) and e["type"] == "too_short" for e in error.value.errors())
+
+
+@pytest.mark.parametrize("field,value,error_path,error_code", [
+    ("classification", "feasible", ("classification",), "literal_error"),
+    ("data_availability", "evidence_supported", ("dimensions", "data_availability", "status"), "literal_error"),
+    ("methodology", "evidence_supported", ("dimensions", "methodology"), "feasibility_citation_required"),
+])
+def test_feasibility_local_rejection_has_specific_schema_codes(field, value, error_path, error_code):
+    result = feasibility()
+    if field == "classification":
+        result[field] = value
+    else:
+        result["dimensions"][field]["status"] = value
+    with pytest.raises(ValidationError) as error:
+        FeasibilityModelOutput.model_validate(result)
+    assert any(e["loc"] == error_path and e["type"] == error_code for e in error.value.errors())
+
+
+def run_mock_feasibility(settings, transport):
+    return structured(QwenClaimClient(settings, transport), settings, FeasibilityModelOutput, "preliminary_feasibility",
+                      FEASIBILITY_INSTRUCTIONS, {}, lambda result: validate_feasibility(result, {"L1"}),
+                      sleep=lambda seconds: None, assessment_timeout_seconds=180)
+
+
+@pytest.mark.parametrize("failure,diagnostic", [
+    ("schema", "datasets (list_type)"),
+    ("reference", "feasibility_reference_not_supplied"),
+])
+def test_feasibility_corrective_retry_uses_safe_validation_details(provider_settings, caplog, failure, diagnostic):
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"verifier_malformed_retries": 1})
+    invalid = feasibility()
+    if failure == "schema":
+        invalid.update(datasets="private-provider-value", **{"private-extra-field": True})
+    else:
+        invalid["dimensions"]["methodology"].update(status="evidence_supported", evidence_refs=["private-invented-id"])
+    transport = RecordedTransport(provider_response(invalid), provider_response(feasibility()))
+    assert run_mock_feasibility(settings, transport).classification == "conditionally_feasible"
+    first, second = [request for request, _ in transport.requests]
+    assert first["messages"] == second["messages"][:2]
+    correction = second["messages"][2]["content"]
+    assert diagnostic in correction and diagnostic in caplog.text
+    if failure == "schema":
+        assert "<field> (extra_forbidden)" in correction
+    for private in ("private-provider-value", "private-extra-field", "private-invented-id", "secret-key"):
+        assert private not in caplog.text + correction
+
+
+@pytest.mark.parametrize("sequence,expected,attempts,corrections", [
+    ([503, 503, 503], LLMTransientProviderError, 3, 0),
+    ([503, 200, 200], ClaimResponseValidationError, 3, 1),
+    ([200, 200], ClaimResponseValidationError, 2, 1),
+    ([200, 429], LLMRateLimitError, 2, 1),
+])
+def test_feasibility_caps_provider_attempts_and_corrective_dispatches(provider_settings, sequence, expected, attempts, corrections):
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"llm_max_retries": 5, "verifier_malformed_retries": 3})
+    invalid = provider_response({})
+    terminal_limit = httpx.Response(429, headers={"Retry-After": "9"})
+    responses = {503: httpx.Response(503), 429: terminal_limit, 200: invalid}
+    transport = RecordedTransport(*(responses[code] for code in sequence), provider_response(feasibility()))
+    with pytest.raises(expected) as error:
+        run_mock_feasibility(settings, transport)
+    assert len(transport.requests) == attempts
+    assert sum(len(request["messages"]) == 3 for request, _ in transport.requests) == corrections
+    if expected is LLMRateLimitError:
+        assert error.value.retry_after == 9
+
+
+def test_feasibility_checks_one_deadline_across_attempts(provider_settings):
+    settings, _ = provider_settings
+    current = [0.0]
+
+    def exhaust_deadline():
+        current[0] = 1.0
+
+    fake = FakeClient(feasibility(), change=exhaust_deadline)
+    with pytest.raises(LLMTimeoutError, match="feasibility assessment deadline"):
+        structured(fake, settings, FeasibilityModelOutput, "preliminary_feasibility", FEASIBILITY_INSTRUCTIONS,
+                   {}, lambda result: None, generation=False, assessment_timeout_seconds=1, clock=lambda: current[0])
+    assert fake.calls == 1
+
+
+@pytest.mark.parametrize("failure,status,reason,expected_header", [
+    ("provider_json", 502, "provider_json_validate_failed", ("X-Validation-Outcome", "provider_json_validate_failed")),
+    ("rate_limited", 429, "rate_limited", ("Retry-After", "12")),
+    ("timeout", 504, "provider_timeout", None),
+    ("reference", 502, "scientific_validation_rejected", ("X-Validation-Outcome", "scientific_validation_rejected")),
+    ("success", 200, None, None),
+])
+def test_feasibility_api_persists_and_reports_distinct_results(setup, provider_settings, monkeypatch, caplog,
+                                                              failure, status, reason, expected_header):
+    db, _, comparison_id = setup
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"llm_max_retries": 0})
+    gap = GapService(db, settings, FakeClient({"candidates": [proposal()]})).generate([comparison_id], "genuine")[0][0]
+    data = feasibility()
+    if failure == "reference":
+        data["dimensions"]["methodology"].update(status="evidence_supported", evidence_refs=["private-reference"])
+    responses = {
+        "provider_json": httpx.Response(400, json={"error": {"code": "json_validate_failed", "message": "private error"}}),
+        "rate_limited": httpx.Response(429, headers={"Retry-After": "12"}),
+        "timeout": httpx.ReadTimeout("private error"),
+        "reference": provider_response(data),
+        "success": provider_response(data),
+    }
+    transport = RecordedTransport(responses[failure])
+    monkeypatch.setattr(routes, "get_database", lambda: db)
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.modules.feasibility_checker.service.QwenClaimClient", lambda s: QwenClaimClient(s, transport))
+    client = TestClient(app)
+    path = f"/api/research-gaps/{gap.gap_id}"
+    response = client.post(f"{path}/assess", json={"provenance_mode": "genuine"})
+    assert response.status_code == status
+    if expected_header:
+        assert response.headers[expected_header[0]] == expected_header[1]
+    stored = client.get(f"{path}/assessments?provenance_mode=genuine").json()["items"][0]
+    assert stored["failure_reason"] == reason and stored["interpretation_status"] == "unverified"
+    if status == 200:
+        assert stored == response.json() and stored["status"] == "completed" and stored["current"]
+        assert stored["result"]["unknown_requirements"]
+        assert client.post(f"{path}/assess", json={"provenance_mode": "genuine"}).json() == stored
+    else:
+        assert stored["status"] == "failed" and stored["result"] is None
+    assert len(transport.requests) == 1
+    assert client.get(path).json()["current"]
+    assert all(value not in caplog.text + response.text for value in ("private error", "private-reference", "secret-key"))
+
+
+def generated_questions(db, settings, comparison_id, *questions):
+    fake = FakeClient({"candidates": [proposal(research_question=text) for text in questions]})
+    return GapService(db, settings, fake).generate([comparison_id], "genuine")[0]
+
+
+class QuestionEncoder:
+    def __init__(self, vectors, change=None):
+        self.vectors = {normalize_question(question): vector for question, vector in vectors.items()}
+        self.change = change
+        self.batches = []
+
+    def embed_texts(self, questions):
+        self.batches.append(questions)
+        if self.change:
+            self.change()
+        return [self.vectors[question] for question in questions]
+
+
+def dedup_client(db, settings, encoder, monkeypatch):
+    monkeypatch.setattr(routes, "get_database", lambda: db)
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+    monkeypatch.setattr(routes, "get_embedding_service", lambda: encoder)
+    return TestClient(app)
+
+
+def test_dedup_screens_both_run_scopes_and_keeps_candidates_and_assessments(setup, monkeypatch):
+    db, settings, comparison_id = setup
+    original = "Does feature scaling affect model accuracy in adult cohorts?"
+    paraphrase = "How does feature scaling influence model accuracy in adult cohorts?"
+    different_outcome = "Does feature scaling affect model latency in adult cohorts?"
+    unrelated = "What estimates average snowfall under coastal weather systems?"
+    source, similar, related = generated_questions(db, settings, comparison_id, original, paraphrase, different_outcome)
+    next_settings = settings.model_copy(update={"gap_generation_model_name": "next-model"})
+    exact, distinct = generated_questions(db, next_settings, comparison_id, original.upper(), unrelated)
+    feasibility_service = FeasibilityService(db, settings, FakeClient(feasibility()))
+    assessment, _ = feasibility_service.assess(source.gap_id, "genuine")
+    original_candidates = list(db.research_gaps.find())
+    assert source.generation_key != exact.generation_key
+
+    encoder = QuestionEncoder({original: [1, 0], paraphrase: [0.99, 0.1],
+                               different_outcome: [0.98, 0.2], unrelated: [0.1, 0.99]})
+    client = dedup_client(db, settings, encoder, monkeypatch)
+    path = f"/api/research-gaps/{source.gap_id}/deduplication"
+    response = client.get(path, params={"scope": "same_run"})
+    assert response.status_code == 200, response.text
+    same_run = {row["gap_id"]: row for row in response.json()["matches"]}
+    assert {key: row["relation"] for key, row in same_run.items()} == {
+        similar.gap_id: "potential_semantic_duplicate", related.gap_id: "related"}
+    assert all(row["same_generation_run"] for row in same_run.values())
+    assert same_run[related.gap_id]["cosine_similarity"] > settings.gap_dedup_potential_threshold
+    assert len(encoder.batches[0]) == 3
+
+    previous = client.get(path, params={"scope": "other_runs"}).json()["matches"]
+    assert {row["gap_id"]: row["relation"] for row in previous} == {
+        exact.gap_id: "exact_duplicate", distinct.gap_id: "distinct"}
+    assert all(not row["same_generation_run"] for row in previous)
+    assert list(db.research_gaps.find()) == original_candidates
+    assert client.get(f"/api/research-gaps/{source.gap_id}/assessments").json()["items"][0]["assessment_id"] == assessment.assessment_id
+    assert feasibility_service.assess(source.gap_id, "genuine")[1]
+
+
+def test_dedup_isolates_provenance_and_paginates_without_repeating_peers(setup, monkeypatch):
+    db, settings, comparison_id = setup
+    original = "Does feature scaling affect model accuracy?"
+    questions = ["How does feature scaling influence model accuracy?", "Does feature scaling affect model latency?"]
+    source, first, second = generated_questions(db, settings, comparison_id, original, *questions)
+    synthetic_id = add_comparison(db, settings, suffix="-dedup-synthetic", mode="synthetic")
+    synthetic = GapService(db, settings, FakeClient({"candidates": [proposal(research_question=original)]})).generate(
+        [synthetic_id], "synthetic")[0][0]
+    encoder = QuestionEncoder({question: [1, 0] for question in [original, *questions]})
+    client = dedup_client(db, settings, encoder, monkeypatch)
+    path = f"/api/research-gaps/{source.gap_id}/deduplication"
+    page = client.get(path, params={"limit": 1}).json()
+    assert len(page["matches"]) == 1 and page["next_after"]
+    next_page = client.get(path, params={"limit": 1, "after": page["next_after"]}).json()
+    assert {row["gap_id"] for row in page["matches"] + next_page["matches"]} == {first.gap_id, second.gap_id}
+    assert next_page["next_after"] is None
+    assert client.get(path, params={"provenance_mode": "synthetic"}).status_code == 404
+    path = f"/api/research-gaps/{synthetic.gap_id}/deduplication"
+    assert client.get(path).status_code == 404
+    assert client.get(path, params={"provenance_mode": "synthetic"}).json()["matches"] == []
+
+
+def test_dedup_excludes_stale_candidates_and_rejects_a_stale_source(setup, monkeypatch):
+    db, settings, comparison_id = setup
+    question = "Does feature scaling affect model accuracy?"
+    source, = generated_questions(db, settings, comparison_id, question)
+    stale_id = add_comparison(db, settings, suffix="-dedup-stale")
+    stale, = generated_questions(db, settings, stale_id, question)
+    db.papers.update_one({"paper_id": "paper-a-dedup-stale"}, {"$set": {"metadata.title": "Changed after generation"}})
+    encoder = QuestionEncoder({})
+    client = dedup_client(db, settings, encoder, monkeypatch)
+    response = client.get(f"/api/research-gaps/{source.gap_id}/deduplication")
+    assert response.status_code == 200, response.text
+    assert response.json()["matches"] == [] and response.json()["skipped_unavailable"] == 1
+    rejected = client.get(f"/api/research-gaps/{stale.gap_id}/deduplication")
+    assert rejected.status_code == 409 and rejected.headers["X-Evidence-Outcome"] == "stale_evidence"
+    assert not encoder.batches
+    assert client.get(f"/api/research-gaps/{stale.gap_id}").status_code == 200
+
+
+def test_dedup_rechecks_currentness_after_embedding(setup, monkeypatch):
+    db, settings, comparison_id = setup
+    question = "Does feature scaling affect model accuracy?"
+    alternative = "How does feature scaling influence model accuracy?"
+    source, _ = generated_questions(db, settings, comparison_id, question, alternative)
+    encoder = QuestionEncoder({question: [1, 0], alternative: [1, 0]}, change=lambda:
+        db.papers.update_one({"paper_id": "paper-a"}, {"$set": {"metadata.title": "Changed during embedding"}}))
+    client = dedup_client(db, settings, encoder, monkeypatch)
+    response = client.get(f"/api/research-gaps/{source.gap_id}/deduplication")
+    assert response.status_code == 409 and response.headers["X-Evidence-Outcome"] == "stale_evidence"
+
+
+def test_dedup_embedding_failure_does_not_make_original_candidate_unavailable(setup, monkeypatch):
+    db, settings, comparison_id = setup
+    source, _ = generated_questions(db, settings, comparison_id, "Can scaling affect accuracy?", "How is accuracy affected?")
+
+    class UnavailableEncoder:
+        def embed_texts(self, questions):
+            raise EmbeddingModelError("private diagnostic")
+
+    client = dedup_client(db, settings, UnavailableEncoder(), monkeypatch)
+    path = f"/api/research-gaps/{source.gap_id}"
+    response = client.get(f"{path}/deduplication")
+    assert response.status_code == 503 and "private diagnostic" not in response.text
+    assert client.get(path).json()["current"]
+
+
+def test_gap_dedup_thresholds_are_independent_and_ordered():
+    configured = Settings(_env_file=None, gap_dedup_related_threshold=0.69, gap_dedup_potential_threshold=0.84)
+    assert configured.comparison_min_similarity == 0.60
+    with pytest.raises(ValidationError, match="related threshold must be below"):
+        Settings(_env_file=None, gap_dedup_related_threshold=0.90, gap_dedup_potential_threshold=0.88)

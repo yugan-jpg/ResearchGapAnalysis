@@ -10,12 +10,15 @@ from app.core.config import get_settings
 from app.db.mongodb import get_database
 from app.modules.claim_extraction.errors import (ClaimResponseValidationError, ClaimStorageError,
     LLMAuthenticationError, LLMConfigurationError, LLMProviderError, LLMRateLimitError, LLMTimeoutError)
+from app.modules.embeddings.errors import EmbeddingError
+from app.modules.embeddings.service import get_embedding_service
 from app.modules.feasibility_checker.service import FeasibilityService
+from app.modules.research_gap_analysis.deduplication_service import screen_saved_questions
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable
 from app.modules.research_gap_analysis.jobs import WorkInProgress, failure_reason
 from app.modules.research_gap_analysis.service import GapService
 from app.schemas.research_gaps import (Assessment, AssessmentList, FeasibilityRequest, GapCategory,
-                                       GapGenerateResponse, GapList, GapRecord, GapRequest)
+    GapDeduplication, GapDedupScope, GapGenerateResponse, GapList, GapRecord, GapRequest, Identifier, Mode)
 
 router = APIRouter(prefix="/research-gaps", tags=["research gaps and feasibility"])
 
@@ -33,7 +36,7 @@ def errors():
                             headers={"X-Validation-Outcome": failure_reason(error)}) from error
     except LLMRateLimitError as error:
         headers = {"Retry-After": str(ceil(error.retry_after))} if error.retry_after is not None else None
-        raise HTTPException(429, "The current token budget or provider rate limit prevents generation.",
+        raise HTTPException(429, "The current token budget or provider rate limit prevents this request.",
                             headers=headers) from error
     except LLMTimeoutError as error:
         raise HTTPException(504, "The model provider timed out. Retry later.") from error
@@ -83,6 +86,20 @@ def get_gap(gap_id: str, provenance_mode: Literal["genuine", "synthetic"] = "gen
         if record is None:
             raise HTTPException(404, "Candidate not found.")
         return record
+
+
+@router.get("/{gap_id}/deduplication", response_model=GapDeduplication)
+def deduplicate_gap(gap_id: str, provenance_mode: Mode = "genuine", scope: GapDedupScope = "all",
+                    after: Identifier | None = Query(default=None), limit: int = Query(20, ge=1, le=50)):
+    with errors():
+        try:
+            result = screen_saved_questions(get_database(), get_settings(), get_embedding_service(), gap_id,
+                                            provenance_mode, scope, after, limit)
+        except EmbeddingError as error:
+            raise HTTPException(503, "The local embedding model could not evaluate question similarity.") from error
+        if result is None:
+            raise HTTPException(404, "Candidate not found.")
+        return result
 
 
 @router.post("/{gap_id}/assess", response_model=Assessment)

@@ -21,7 +21,7 @@ from app.modules.claim_extraction.errors import (
     LLMTransientProviderError,
 )
 from app.schemas.claims import LLMClaimPayload
-from app.modules.claim_extraction.usage import parse_retry_after, usage_monitor
+from app.modules.claim_extraction.usage import QuotaPreflightError, parse_retry_after, usage_monitor
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -59,6 +59,12 @@ def structured_payload(model_name, messages, response_format, *, max_completion_
 def request_token_estimate(payload, fallback_output_tokens):
     input_estimate = math.ceil(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) / 3)
     return input_estimate + payload.get("max_completion_tokens", fallback_output_tokens)
+
+
+def _log_rate_limit(model, origin, estimated_tokens, reserved_completion, headroom):
+    logger.warning("Groq model=%s rate_limit_origin=%s estimated_input_tokens=%d reserved_completion_tokens=%d "
+                   "available_token_headroom=%s", model, origin, estimated_tokens - reserved_completion,
+                   reserved_completion, headroom if headroom is not None else "unknown")
 
 
 async def _post_with_timeout(url, headers, payload, timeout):
@@ -179,6 +185,7 @@ class QwenClaimClient:
         headers[self.settings.llm_api_auth_header] = auth_value
         model = str(payload.get("model", self.settings.llm_model_name))
         estimate = request_token_estimate(payload, self.settings.groq_estimated_output_tokens)
+        reserved_completion = payload.get("max_completion_tokens", self.settings.groq_estimated_output_tokens)
         retries = self.settings.llm_max_retries if deadline is None else 0
 
         for attempt in range(retries + 1):
@@ -205,9 +212,13 @@ class QwenClaimClient:
                         body = response.json()
                     except ValueError:
                         body = None
-                    usage_monitor.observe(model, response.headers, body.get("usage") if isinstance(body, dict) else None, estimate)
+                    provider_headroom = usage_monitor.observe(
+                        model, response.headers, body.get("usage") if isinstance(body, dict) else None, estimate)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("Structured request deadline elapsed.")
+            except QuotaPreflightError as error:
+                _log_rate_limit(model, "local_preflight", estimate, reserved_completion, error.headroom)
+                raise LLMRateLimitError(str(error), origin="local_preflight") from error
             except ValueError as error:
                 raise LLMRateLimitError(str(error)) from error
             except (httpx.TimeoutException, TimeoutError) as error:
@@ -225,15 +236,17 @@ class QwenClaimClient:
 
             if response.status_code == 429:
                 retry_after = parse_retry_after(response.headers.get("retry-after"))
+                _log_rate_limit(model, "provider_429", estimate, reserved_completion, provider_headroom)
                 if attempt < retries:
                     logger.warning("Groq model=%s rate limited; retry %d of %d", model, attempt + 1, retries)
                     delay = retry_after if retry_after is not None else 2**attempt
                     if delay > self.settings.groq_max_throttle_wait_seconds:
-                        raise LLMRateLimitError("The provider requested a retry later. Please try again later.")
+                        raise LLMRateLimitError("The provider requested a retry later. Please try again later.",
+                                                origin="provider_429", retry_after=retry_after)
                     self._sleep(max(0, delay) + random.uniform(0, 0.5))
                     continue
                 raise LLMRateLimitError("The model provider is rate limiting requests. Please try again later.",
-                                        retryable=True, retry_after=retry_after)
+                                        retryable=True, retry_after=retry_after, origin="provider_429")
             if response.status_code >= 500:
                 if attempt < retries:
                     logger.warning("Groq model=%s provider unavailable; retry %d of %d", model, attempt + 1, retries)

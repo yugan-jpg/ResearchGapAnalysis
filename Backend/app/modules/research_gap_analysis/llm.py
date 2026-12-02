@@ -56,23 +56,29 @@ def generation_parameters(settings):
 
 
 def structured(client: QwenClaimClient, settings, model, name, instructions, payload, validate, sleep=time.sleep,
-               *, generation=False, assessment_timeout_seconds=None, clock=time.monotonic):
+               *, generation=False, comparison_generation=False, assessment_timeout_seconds=None, clock=time.monotonic):
     messages = structured_messages(instructions, payload)
     response_format = strict_response_format(model, name)
     options = {}
     deadline = None
     validation_failures = 0
     assessment = assessment_timeout_seconds is not None
+    targeted_feedback = assessment or comparison_generation
     validation_retries = settings.verifier_malformed_retries
+    if targeted_feedback:
+        validation_retries = min(validation_retries, 1)
     attempts = validation_retries + 1
     deadline_message = "The feasibility assessment deadline elapsed." if assessment else "The gap generation deadline elapsed."
     if generation:
         attempts = settings.llm_max_retries + 1
-        deadline = clock() + settings.gap_generation_timeout_seconds
+        timeout = settings.gap_generation_timeout_seconds
+        if comparison_generation:
+            attempts = min(attempts, 3)
+            timeout = min(timeout, 180)
+        deadline = clock() + timeout
         options = {"deadline": deadline, **generation_parameters(settings)}
     elif assessment:
         attempts = min(settings.llm_max_retries + 1, 3)
-        validation_retries = min(validation_retries, 1)
         deadline = clock() + assessment_timeout_seconds
         options = {"deadline": deadline}
     for attempt in range(attempts):
@@ -84,10 +90,10 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
         try:
             raw = client.structured_completion(messages, response_format, **options)
         except (LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError) as error:
-            if assessment:
-                logger.warning("Assessment provider failure task=%s type=%s attempt=%d/%d",
+            if targeted_feedback:
+                logger.warning("Structured provider failure task=%s type=%s attempt=%d/%d",
                                name, type(error).__name__, attempt + 1, attempts)
-            if (deadline is None or attempt + 1 >= attempts or (assessment and validation_failures)
+            if (deadline is None or attempt + 1 >= attempts or (targeted_feedback and validation_failures)
                     or (isinstance(error, LLMRateLimitError) and not error.retryable)):
                 raise
             # The monitor already schedules against Retry-After and the quota reset.
@@ -110,7 +116,7 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
                 issues = error.errors(include_input=False, include_context=False, include_url=False)
                 reason = ("malformed_provider_response" if any(issue["type"] == "json_invalid" for issue in issues)
                           else "response_schema_rejected")
-                if assessment:
+                if targeted_feedback:
                     detail = _schema_diagnostics(issues, response_format)
             else:
                 candidates = getattr(result, "candidates", None)
@@ -119,8 +125,9 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
                     validate(result)
                 except DuplicateCandidates:
                     reason = "duplicate_candidates"
+                    guidance = "Return distinct research questions without repetitions."
                 except ScientificValidationError as error:
-                    reason = "scientific_validation_rejected"
+                    reason = "candidate_validation_rejected" if comparison_generation else "scientific_validation_rejected"
                     detail, guidance = error.code, error.guidance
                 except ValueError:
                     reason = "candidate_validation_rejected"
@@ -130,8 +137,8 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
                     return result
         logger.warning("Structured response rejected task=%s reason=%s attempt=%d parsed_candidates=%s",
                        name, reason, attempt + 1, candidate_count)
-        if assessment and detail:
-            logger.warning("Feasibility validation task=%s attempt=%d details=%s", name, attempt + 1, detail)
+        if targeted_feedback and detail:
+            logger.warning("Structured validation task=%s attempt=%d details=%s", name, attempt + 1, detail)
         validation_failures += 1
         delay = min(2 ** attempt, 8)
         if (attempt + 1 >= attempts or validation_failures > validation_retries
@@ -141,7 +148,7 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
         correction = ("The previous response was incomplete. Return shorter JSON within the completion budget."
                       if reason == "truncated_response" else
                       "The previous response was invalid. Return the required schema and only supplied evidence references.")
-        if assessment:
+        if targeted_feedback:
             correction = f"{correction} Validation issue: {detail or reason}."
             if guidance:
                 correction = f"{correction} {guidance}"

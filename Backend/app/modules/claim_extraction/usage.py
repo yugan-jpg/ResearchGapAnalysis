@@ -36,6 +36,26 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
 
 
+class QuotaPreflightError(ValueError):
+    """A quota rejection before any provider request, with optional token headroom."""
+
+    def __init__(self, message: str, headroom: int | None):
+        super().__init__(message)
+        self.headroom = headroom
+
+
+def _token_headroom(state, limit, fraction, now):
+    known = []
+    if limit:
+        rolling_tokens = sum(tokens for observed, tokens in state["events"] if now - observed < 60)
+        known.append(math.floor(limit * fraction) - rolling_tokens)
+    remaining = state.get("remaining_tokens")
+    if remaining is not None and now < state.get("token_reset_at", 0):
+        margin = (state.get("token_limit") or 0) * (1 - fraction)
+        known.append(math.floor(remaining - margin))
+    return max(0, min(known)) if known else None
+
+
 class UsageMonitor:
     """One serialized request per model per process; never prints credentials."""
 
@@ -69,7 +89,8 @@ class UsageMonitor:
             rpm = settings.verifier_requests_per_minute if is_verifier else settings.llm_requests_per_minute
             fraction = settings.groq_rate_safety_fraction
             if limit and estimated_tokens > limit * fraction:
-                raise ValueError("Estimated request exceeds the safe per-minute token budget.")
+                raise QuotaPreflightError("Estimated request exceeds the safe per-minute token budget.",
+                                          _token_headroom(state, limit, fraction, self.clock()))
             waited = 0.0
             while True:
                 now = self.clock()
@@ -95,15 +116,17 @@ class UsageMonitor:
                     break
                 delay = max(delays)
                 if waited + delay > settings.groq_max_throttle_wait_seconds:
-                    raise ValueError("Provider quota reset exceeds configured maximum throttle wait.")
+                    raise QuotaPreflightError("Provider quota reset exceeds configured maximum throttle wait.",
+                                              _token_headroom(state, limit, fraction, now))
                 if deadline is not None and now + delay >= deadline:
-                    raise ValueError("Provider quota will not reset within the generation deadline.")
+                    raise QuotaPreflightError("Provider quota will not reset within the generation deadline.",
+                                              _token_headroom(state, limit, fraction, now))
                 logger.warning("Groq model=%s throttling for %.1fs; local estimate=%s tokens", model, delay, estimated_tokens)
                 self.sleep(delay)
                 waited += delay
             yield
 
-    def observe(self, model, headers, usage, estimated_tokens):
+    def observe(self, model, headers, usage, estimated_tokens) -> int | None:
         state = self._state.setdefault(model, {"events": deque(), "requests": 0, "reported_tokens": 0, "estimated_tokens": 0})
         actual = usage.get("total_tokens") if isinstance(usage, dict) else None
         reported = type(actual) is int and actual >= 0
@@ -146,6 +169,7 @@ class UsageMonitor:
                 if percent >= 80:
                     logger.warning("Groq model=%s provider %s quota %.0f%% consumed%s", model, label, percent,
                                    " (90% threshold)" if percent >= 90 else " (80% threshold)")
+        return remaining_tokens if remaining_tokens is not None and remaining_tokens >= 0 else None
 
 
 usage_monitor = UsageMonitor()

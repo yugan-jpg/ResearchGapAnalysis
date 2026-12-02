@@ -10,12 +10,12 @@ from app.modules.contradiction_detection.repository import _digest
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, select_evidence
 from app.modules.research_gap_analysis.jobs import acquire, failure_reason, finish
 from app.modules.research_gap_analysis import limitation
-from app.modules.research_gap_analysis.llm import (DuplicateCandidates, SCIENTIFIC_GROUNDING, generation_parameters,
-                                                   structured, structured_messages)
+from app.modules.research_gap_analysis.llm import (DuplicateCandidates, SCIENTIFIC_GROUNDING, ScientificValidationError,
+                                                   generation_parameters, structured, structured_messages)
 from app.schemas.research_gaps import ClaimReference, GapRecord, ProposedGaps, ProposedLimitationGaps
 
 logger = logging.getLogger("uvicorn.error").getChild("research_gaps")
-PROMPT_VERSION = "gap-generation-v3"
+PROMPT_VERSION = "gap-generation-v4"
 NOVELTY = "A candidate question within the supplied corpus; novelty and scientific validity are not established."
 LIMITATION_NOVELTY = "This candidate is scoped to the supplied sources. Novelty has not been evaluated."
 INSTRUCTIONS = """Identify potential, unresolved research questions grounded in the supplied comparisons.
@@ -32,6 +32,10 @@ weaknesses. Use documented_limitation only for a claim labeled limitation, uncer
 future_research; use supported_mismatch only for an explicit mismatch. Include both claims of every
 selected comparison as supporting or qualifying evidence. Verification context helps interpret
 the claims; cite only supplied claim reference IDs and do not invent identifiers or quotations.
+For each candidate, include at least one assertion with at least one evidence reference per assertion,
+at least two supporting references covering two distinct papers, and at least one scope limitation.
+Use nonblank text of at most 2,000 characters and supplied reference IDs of at most 128 characters.
+Additional categories must be unique and exclude the primary category.
 Preserve populations, quantities, scope, uncertainty and limitations. Distinguish four categories from
 mismatch types. Make questions focused, and avoid equivalent or overlapping questions. Scientific
 interpretations remain unverified and novelty is restricted to this corpus. Return at most
@@ -63,30 +67,30 @@ def _limitation_fields(proposed, refs):
 
 def _validate(payload, refs, result, maximum):
     if len(result.candidates) > maximum:
-        raise ValueError("Too many candidates.")
+        raise ScientificValidationError("comparison_candidate_limit", "Stay within maximum_candidates.")
     comparisons = {c["comparison_id"]: c for c in payload["comparisons"]}
     source_categories = {s["reference"]: s["category"] for c in payload["comparisons"] for s in c["sources"]}
     questions = set()
     for gap in result.candidates:
         all_refs = gap.supporting_refs + gap.qualifying_refs
         if any(ref not in refs for ref in all_refs):
-            raise ValueError("Invalid evidence reference.")
+            raise ScientificValidationError("comparison_reference_not_supplied", "Use only reference IDs supplied in the evidence.")
         if any(ref not in refs or ref not in all_refs for assertion in gap.assertions for ref in assertion.evidence_refs):
-            raise ValueError("Invalid assertion evidence.")
+            raise ScientificValidationError("comparison_assertion_reference_invalid", "Cite only supplied IDs also listed in supporting_refs or qualifying_refs.")
         if len({refs[r]["paper_id"] for r in gap.supporting_refs}) < 2:
-            raise ValueError("A comparison candidate requires support from both papers.")
+            raise ScientificValidationError("comparison_support_requires_two_papers", "Choose supporting references from two different papers.")
         if set(all_refs) != set(refs):
-            raise ValueError("Both sides of every selected comparison must be included as supporting or qualifying evidence.")
+            raise ScientificValidationError("comparison_reference_coverage_incomplete", "Include both sides of every comparison in supporting_refs or qualifying_refs.")
         has_limitation = any(source_categories[r] in {"limitation", "uncertainty", "future_research"} for r in all_refs)
         if not has_limitation and not any(c["relationship"] in {"direct_contradiction", "partial_contradiction"}
                                           for c in comparisons.values()):
-            raise ValueError("Ordinary agreement or contextual difference does not establish an unresolved question.")
+            raise ScientificValidationError("comparison_unresolved_question_unsupported", "Return no candidates when the evidence shows only agreement or ordinary contextual differences.")
         if gap.basis == "direct_contradiction" and not any(c["relationship"] == "direct_contradiction" for c in comparisons.values()):
-            raise ValueError("No direct contradiction supports this basis.")
+            raise ScientificValidationError("comparison_direct_contradiction_missing", "Use direct_contradiction only with a verified direct contradiction.")
         if gap.basis == "supported_mismatch" and not any(c["mismatch_types"] for c in comparisons.values()):
-            raise ValueError("No mismatch supports this basis.")
+            raise ScientificValidationError("comparison_mismatch_missing", "Use supported_mismatch only with an explicit mismatch.")
         if gap.basis == "documented_limitation" and not has_limitation:
-            raise ValueError("No documented limitation supports this basis.")
+            raise ScientificValidationError("comparison_limitation_missing", "Use documented_limitation only with a trusted limitation, uncertainty, or future research claim.")
         question = _normalize(gap.research_question)
         if question in questions:
             raise DuplicateCandidates("Repeated question.")
@@ -172,7 +176,7 @@ class GapService:
                         discovery_pathway, mode, len(evidence_ids), job_fields["claim_reference_count"], context_count, key)
             result = structured(self.client, self.settings, schema, task, instructions, payload,
                                 lambda parsed: validator(payload, refs, parsed, self.settings.gap_max_candidates),
-                                generation=True)
+                                generation=True, comparison_generation=not is_limitation)
             try:
                 _, _, now_fingerprint = selector(self.db, self.settings, evidence_ids, mode)
             except EvidenceUnavailable as error:

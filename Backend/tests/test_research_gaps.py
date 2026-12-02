@@ -27,9 +27,10 @@ from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, sele
 from app.modules.research_gap_analysis.deduplication import normalize_question
 from app.modules.research_gap_analysis.jobs import WorkInProgress, acquire
 from app.modules.research_gap_analysis.llm import structured
-from app.modules.research_gap_analysis.service import GapService
+from app.modules.research_gap_analysis.service import GapService, INSTRUCTIONS as COMPARISON_INSTRUCTIONS, _validate as validate_comparison
 from app.schemas.comparisons import Candidate, ClaimSource
-from app.schemas.research_gaps import ClaimReference, FeasibilityModelOutput, GapRequest, ProposedFeasibility, ProposedGaps
+from app.schemas.research_gaps import (ClaimReference, FeasibilityModelOutput, GapRequest, ProposedFeasibility,
+                                       ProposedGap, ProposedGaps)
 
 
 def add_comparison(db, settings, suffix="", mode="genuine", relationship="direct_contradiction", mismatches=None,
@@ -1344,3 +1345,128 @@ def test_gap_dedup_thresholds_are_independent_and_ordered():
     assert configured.comparison_min_similarity == 0.60
     with pytest.raises(ValidationError, match="related threshold must be below"):
         Settings(_env_file=None, gap_dedup_related_threshold=0.90, gap_dedup_potential_threshold=0.88)
+
+
+def test_comparison_provider_contract_describes_the_existing_local_rules():
+    schema = strict_response_format(ProposedGaps, "research_gap_candidates")["json_schema"]
+    assert schema["strict"]
+    gap_shape = schema["schema"]["$defs"]["ProposedGap"]
+    assertion_shape = schema["schema"]["$defs"]["Assertion"]
+    assert gap_shape["additionalProperties"] is assertion_shape["additionalProperties"] is False
+    assert set(gap_shape["properties"]) == set(gap_shape["required"])
+    for field in ("assertions", "supporting_refs", "scope_limitations", "additional_categories"):
+        assert gap_shape["properties"][field]["description"]
+    assert assertion_shape["properties"]["evidence_refs"]["description"]
+    for constraint in ("at least one assertion", "at least one evidence reference per assertion",
+                       "at least two supporting references covering two distinct papers", "at least one scope limitation",
+                       "nonblank text of at most 2,000 characters", "unique and exclude the primary category"):
+        assert constraint in COMPARISON_INSTRUCTIONS
+
+
+@pytest.mark.parametrize("overrides,path,error_code", [
+    ({"assertions": []}, ("assertions",), "too_short"),
+    ({"assertions": [{"text": "A test assertion.", "evidence_refs": []}]}, ("assertions", 0, "evidence_refs"), "too_short"),
+    ({"supporting_refs": ["C1L"]}, ("supporting_refs",), "too_short"),
+    ({"scope_limitations": []}, ("scope_limitations",), "too_short"),
+    ({"title": "   "}, ("title",), "string_too_short"),
+    ({"research_question": "x" * 2001}, ("research_question",), "string_too_long"),
+    ({"additional_categories": ["empirical"]}, (), "comparison_categories_not_unique"),
+    ({"additional_categories": ["application", "application"]}, (), "comparison_categories_not_unique"),
+])
+def test_comparison_local_contract_keeps_length_and_category_requirements(overrides, path, error_code):
+    with pytest.raises(ValidationError) as error:
+        ProposedGap.model_validate(proposal(**overrides))
+    assert any(e["loc"] == path and e["type"] == error_code for e in error.value.errors())
+
+
+def run_mock_comparison(db, settings, comparison_id, transport):
+    payload, refs, _ = select_evidence(db, settings, [comparison_id], "genuine", for_generation=True)
+    return structured(QwenClaimClient(settings, transport), settings, ProposedGaps, "research_gap_candidates",
+                      COMPARISON_INSTRUCTIONS, payload,
+                      lambda result: validate_comparison(payload, refs, result, settings.gap_max_candidates),
+                      sleep=lambda seconds: None, generation=True, comparison_generation=True)
+
+
+@pytest.mark.parametrize("overrides,detail", [
+    ({"scope_limitations": [], "private-unknown-key": "private-model-value"}, "candidates.0.scope_limitations (too_short)"),
+    ({"supporting_refs": ["C1L", "C1L"], "qualifying_refs": ["C1R"]}, "comparison_support_requires_two_papers"),
+    ({"qualifying_refs": ["private-invented-reference"]}, "comparison_reference_not_supplied"),
+])
+def test_comparison_corrective_feedback_and_logs_omit_raw_values(setup, provider_settings, caplog, overrides, detail):
+    db, _, comparison_id = setup
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"verifier_malformed_retries": 1})
+    transport = RecordedTransport(provider_response({"candidates": [proposal(**overrides)]}),
+                                   provider_response({"candidates": [proposal()]}))
+    assert len(run_mock_comparison(db, settings, comparison_id, transport).candidates) == 1
+    first, second = [request for request, _ in transport.requests]
+    assert first["messages"] == second["messages"][:2] and len(second["messages"]) == 3
+    correction = second["messages"][2]["content"]
+    assert detail in correction and detail in caplog.text
+    if "private-unknown-key" in overrides:
+        assert "candidates.0.<field> (extra_forbidden)" in correction
+    assert all(private not in correction + caplog.text for private in
+               ("private-unknown-key", "private-model-value", "private-invented-reference", "secret-key"))
+
+
+@pytest.mark.parametrize("statuses,expected,dispatches,corrections", [
+    ([503, 503, 503], LLMTransientProviderError, 3, 0),
+    ([503, 200, 200], ClaimResponseValidationError, 3, 1),
+    ([200, 200], ClaimResponseValidationError, 2, 1),
+    ([200, 503], LLMTransientProviderError, 2, 1),
+    ([200, 429], LLMRateLimitError, 2, 1),
+])
+def test_comparison_shared_budget_limits_provider_attempts_and_correction(setup, provider_settings, statuses, expected,
+                                                                        dispatches, corrections):
+    db, _, comparison_id = setup
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"llm_max_retries": 5, "verifier_malformed_retries": 3})
+    responses = {503: httpx.Response(503), 200: provider_response({}),
+                 429: httpx.Response(429, headers={"Retry-After": "9"})}
+    transport = RecordedTransport(*(responses[code] for code in statuses), provider_response({"candidates": []}))
+    with pytest.raises(expected) as error:
+        run_mock_comparison(db, settings, comparison_id, transport)
+    assert len(transport.requests) == dispatches
+    assert sum(len(request["messages"]) == 3 for request, _ in transport.requests) == corrections
+    if expected is LLMRateLimitError:
+        assert error.value.origin == "provider_429" and error.value.retry_after == 9
+
+
+def test_comparison_shared_deadline_is_at_most_180_seconds(provider_settings):
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"gap_generation_timeout_seconds": 600})
+    current = [0.0]
+
+    def expire_deadline():
+        current[0] = 180.0
+
+    fake = FakeClient({"candidates": []}, change=expire_deadline)
+    with pytest.raises(LLMTimeoutError, match="gap generation deadline"):
+        structured(fake, settings, ProposedGaps, "research_gap_candidates", COMPARISON_INSTRUCTIONS, {},
+                   lambda result: None, generation=True, comparison_generation=True, clock=lambda: current[0])
+    assert fake.calls == 1
+
+
+@pytest.mark.parametrize("origin,provider_headers,headroom,after,dispatches", [
+    ("local_preflight", {}, "2250", None, 0),
+    ("provider_429", {"x-ratelimit-remaining-tokens": "123", "Retry-After": "12"}, "123", "12", 1),
+    ("provider_429", {}, "unknown", None, 1),
+])
+def test_comparison_rate_limit_origin_and_safe_quota_diagnostics(setup, provider_settings, monkeypatch, caplog,
+                                                                 origin, provider_headers, headroom, after, dispatches):
+    db, _, comparison_id = setup
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"gap_generation_model_name": settings.verifier_model_name,
+        "gap_generation_max_completion_tokens": 4096, "llm_max_retries": 0,
+        "verifier_tokens_per_minute": 2500 if origin == "local_preflight" else 0})
+    transport = RecordedTransport(httpx.Response(429, headers=provider_headers,
+        json={"error": {"message": "private-provider-body"}}))
+    monkeypatch.setattr(routes, "get_database", lambda: db)
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.modules.research_gap_analysis.service.QwenClaimClient", lambda s: QwenClaimClient(s, transport))
+    response = TestClient(app).post("/api/research-gaps/generate", json={"comparison_ids": [comparison_id]})
+    assert response.status_code == 429 and response.headers["X-Rate-Limit-Origin"] == origin
+    assert response.headers.get("Retry-After") == after and len(transport.requests) == dispatches
+    assert f"rate_limit_origin={origin}" in caplog.text and f"available_token_headroom={headroom}" in caplog.text
+    assert "estimated_input_tokens=" in caplog.text and "reserved_completion_tokens=4096" in caplog.text
+    assert all(private not in caplog.text + response.text for private in ("private-provider-body", "secret-key"))

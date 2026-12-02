@@ -1,3 +1,6 @@
+from typing import Literal
+
+
 class ClaimExtractionError(Exception):
     """Base error for scientific claim extraction."""
 
@@ -13,10 +16,12 @@ class LLMTimeoutError(ClaimExtractionError):
 class LLMRateLimitError(ClaimExtractionError):
     """The hosted LLM provider rejected the request due to rate limiting."""
 
-    def __init__(self, message: str, *, retryable: bool = False, retry_after: float | None = None):
+    def __init__(self, message: str, *, retryable: bool = False, retry_after: float | None = None,
+                 origin: Literal["local_preflight", "provider_429"] | None = None):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
+        self.origin = origin
 
 
 class LLMProviderError(ClaimExtractionError):

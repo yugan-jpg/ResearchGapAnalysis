@@ -54,7 +54,7 @@ class GapRequest(BaseModel):
 class Assertion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: ShortText
-    evidence_refs: list[Identifier] = Field(min_length=1, max_length=12)
+    evidence_refs: list[Identifier] = Field(min_length=1, max_length=12, description="One or more supplied reference IDs.")
 
 
 class ProposedGap(BaseModel):
@@ -62,19 +62,19 @@ class ProposedGap(BaseModel):
     title: ShortText
     description: ShortText
     primary_category: GapCategory
-    additional_categories: list[GapCategory] = Field(max_length=3)
+    additional_categories: list[GapCategory] = Field(max_length=3, description="Distinct categories excluding the primary category.")
     research_question: ShortText
     unresolved_question: ShortText
     basis: Literal["direct_contradiction", "documented_limitation", "supported_mismatch"]
-    assertions: list[Assertion] = Field(min_length=1, max_length=8)
-    supporting_refs: list[Identifier] = Field(min_length=2, max_length=12)
+    assertions: list[Assertion] = Field(min_length=1, max_length=8, description="One or more cited assertions.")
+    supporting_refs: list[Identifier] = Field(min_length=2, max_length=12, description="Two or more references from distinct papers.")
     qualifying_refs: list[Identifier] = Field(max_length=12)
-    scope_limitations: list[ShortText] = Field(min_length=1, max_length=8)
+    scope_limitations: list[ShortText] = Field(min_length=1, max_length=8, description="One or more scope limitations.")
 
     @model_validator(mode="after")
     def categories_unique(self):
         if self.primary_category in self.additional_categories or len(set(self.additional_categories)) != len(self.additional_categories):
-            raise ValueError("Gap categories must be distinct.")
+            raise PydanticCustomError("comparison_categories_not_unique", "Additional categories must be distinct and exclude the primary category.")
         return self
 
 

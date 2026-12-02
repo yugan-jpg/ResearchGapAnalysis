@@ -35,7 +35,9 @@ def errors():
         raise HTTPException(502, "The model returned an invalid or unsupported structured response.",
                             headers={"X-Validation-Outcome": failure_reason(error)}) from error
     except LLMRateLimitError as error:
-        headers = {"Retry-After": str(ceil(error.retry_after))} if error.retry_after is not None else None
+        headers = {"Retry-After": str(ceil(error.retry_after))} if error.retry_after is not None else {}
+        if error.origin is not None:
+            headers["X-Rate-Limit-Origin"] = error.origin
         raise HTTPException(429, "The current token budget or provider rate limit prevents this request.",
                             headers=headers) from error
     except LLMTimeoutError as error:

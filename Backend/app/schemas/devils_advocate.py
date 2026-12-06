@@ -3,13 +3,18 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, model_validator
 
 from app.schemas.research_gaps import DiscoveryPathway, Identifier, Mode
 
 Verdict = Literal["supported", "requires_revision", "insufficient_evidence", "rejected"]
 ExecutionStatus = Literal["processing", "completed", "incomplete", "unavailable", "failed", "stale"]
 RetrievalStatus = Literal["complete", "empty", "incomplete", "failed"]
+RetrievalExecution = Literal["not_started", "completed", "partial", "failed"]
+EmbeddingReadiness = Literal["cold", "loading", "ready", "failed", "unknown"]
+RetrievalStage = Literal["initialization", "index_validation", "encoding", "atlas_search", "trusted_claim_selection",
+                         "claim_ranking", "context_assembly"]
+NoveltyStatus = Literal["already_addressed", "partially_investigated", "no_relevant_counterevidence", "insufficient_information"]
 FeasibilityStatus = Literal["included", "unavailable", "omitted_for_budget"]
 SourceRole = Literal[
     "primary_experimental", "primary_observational", "primary_qualitative", "primary_theoretical",
@@ -62,6 +67,7 @@ class RetrievalConfig(BaseModel):
     max_claims: int
     claims_per_paper: int
     timeout_seconds: int
+    embedding_readiness_timeout_seconds: int | None = Field(default=None, ge=1, le=300)
     context_bytes: int
 
 
@@ -79,7 +85,21 @@ class RetrievalCoverage(BaseModel):
     included_claims: int = Field(ge=0)
     limitations: list[Literal["query_failed", "retrieval_unavailable", "provenance_postfilter_at_limit",
                               "trusted_claim_page_limit", "unverified_retrieved_passages", "retrieved_source_changed",
-                              "claim_limit", "critic_context_budget", "retrieval_deadline"]]
+                              "claim_limit", "critic_context_budget", "retrieval_deadline", "embedding_initialization_unavailable",
+                              "index_validation_failed", "embedding_encoding_failed", "claim_selection_failed"]]
+    execution: RetrievalExecution | None = None
+    queries_attempted: int | None = Field(default=None, ge=0)
+    claims_considered: int | None = Field(default=None, ge=0)
+    claims_selected: int | None = Field(default=None, ge=0)
+    eligible_claims_by_paper: dict[str, int] = Field(default_factory=dict)
+    selected_claims_by_paper: dict[str, int] = Field(default_factory=dict)
+    omissions: dict[Literal["duplicate_claims", "retrieved_claim_limit", "retrieved_context_budget",
+                            "required_original_context_budget", "feasibility_context_budget",
+                            "feasibility_detail_budget"], int] = Field(default_factory=dict)
+    stage_ms: dict[RetrievalStage, int] = Field(default_factory=dict)
+    failed_stage: RetrievalStage | None = None
+    embedding_before: EmbeddingReadiness = "unknown"
+    embedding_after: EmbeddingReadiness = "unknown"
 
 
 class CriticStatement(BaseModel):
@@ -92,7 +112,7 @@ class CriticStatement(BaseModel):
 class PremiseAssessment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     premise_id: Identifier | None = Field(description="A supplied premise ID, or null for an additional premise.")
-    premise: CriticText
+    premise: str = Field(min_length=1)
     material: bool
     status: Literal["supported", "refuted", "unresolved"]
     rationale: CriticText
@@ -104,7 +124,7 @@ class EvidenceSufficiency(CriticStatement):
 
 
 class NoveltyAssessment(CriticStatement):
-    status: Literal["already_addressed", "partially_investigated", "no_relevant_counterevidence", "insufficient_information"]
+    status: NoveltyStatus
 
 
 class SignificanceAssessment(CriticStatement):
@@ -139,6 +159,140 @@ class CriticResult(BaseModel):
     counterevidence_refs: RefList
 
 
+class PremiseJudgment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    material: StrictBool
+    status: Literal["supported", "refuted", "unresolved"]
+    rationale: CriticText
+    evidence_refs: RefList
+    immaterial_reason: CriticText | None
+
+
+class AdditionalPremise(PremiseJudgment):
+    premise: CriticText
+
+
+class NoveltyJudgment(NoveltyAssessment):
+    scope: Literal["same_scope", "partially_overlapping"] | None
+
+
+class DesignMismatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    anchor: Identifier
+    question_requirement: CriticText
+    design_feature: CriticText
+    consequence: CriticText
+
+
+class ObjectionJudgment(MaterialObjection):
+    premise_id: Identifier | None
+    design_mismatch: DesignMismatch | None
+
+
+class LinkedRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    objection_index: StrictInt | None
+    premise_id: Identifier | None
+    action: CriticText
+    intended_effect: CriticText
+
+
+class EvidenceBlocker(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    premise_id: Identifier | None
+    scope: CriticText
+    blocker: CriticText
+    needed_evidence: CriticText
+
+
+class FeasibilityJudgment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dimension: Literal["methodology", "data_access", "resources", "ethics", "permissions"]
+    grounding: Literal["unverified", "preliminary_assessment", "trusted_methodology"]
+    rationale: CriticText | None
+    evidence_refs: RefList
+
+
+class CriticOutput(BaseModel):
+    """Provider response before the server reconstructs the historical API representation."""
+
+    model_config = ConfigDict(extra="forbid")
+    verdict: Verdict
+    verdict_reason: CriticStatement
+    evidence_sufficiency: EvidenceSufficiency
+    novelty: NoveltyJudgment
+    scientific_significance: SignificanceAssessment
+    premises: dict[str, PremiseJudgment] = Field(max_length=32)
+    additional_premises: list[AdditionalPremise] = Field(max_length=32)
+    evidence_attribution: dict[str, SourceRole] = Field(max_length=40)
+    alternative_explanations: list[CriticStatement] = Field(max_length=8)
+    feasibility_objections: list[FeasibilityJudgment] = Field(max_length=8)
+    material_objections: list[ObjectionJudgment] = Field(max_length=8)
+    unresolved_concerns: list[CriticStatement] = Field(max_length=8)
+    recommended_revisions: list[LinkedRevision] = Field(max_length=8)
+    abstention: EvidenceBlocker | None
+    supporting_evidence_refs: RefList
+    counterevidence_refs: RefList
+
+
+class CriticContractDetails(BaseModel):
+    version: Literal["critic-contract-v3"] = "critic-contract-v3"
+    premise_source_refs: dict[str, list[str]]
+    qualifier_refs: dict[str, list[str]]
+    immaterial_reasons: dict[str, str]
+    additional_premise_ids: list[str]
+    novelty_scope: Literal["same_scope", "partially_overlapping"] | None
+    material_objections: list[ObjectionJudgment]
+    recommended_revisions: list[LinkedRevision]
+    feasibility_objections: list[FeasibilityJudgment]
+    abstention: EvidenceBlocker | None
+
+
+CriticRule = Literal[
+    "source_attribution", "premise_coverage", "incomplete_novelty_search", "invalid_novelty_citations",
+    "invalid_evidence_reference", "objection_basis", "uncited_premise_verdict", "unlisted_refutation",
+    "novelty_without_primary_evidence", "unsupported_positive_verdict", "revision_without_action",
+    "rejection_without_objection", "novelty_scope", "objection_link", "design_mismatch", "abstention_blocker",
+    "abstention_conflict", "feasibility_grounding", "duplicate_json_key",
+]
+MAX_CRITIC_VIOLATIONS = 12
+
+
+class CriticViolation(BaseModel):
+    rule: CriticRule
+    field: str
+    missing_aliases: list[str] = Field(default_factory=list, max_length=40)
+    unexpected_reference_count: int | None = None
+    duplicate_positions: list[int] = Field(default_factory=list, max_length=16)
+    missing_premise_ids: list[str] = Field(default_factory=list, max_length=32)
+    duplicate_premise_ids: list[str] = Field(default_factory=list, max_length=32)
+    expected: list[str] = Field(default_factory=list, max_length=8)
+    actual: str | None = None
+
+
+class CriticAttempt(BaseModel):
+    input_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    estimated_input_tokens: int
+    reserved_completion_tokens: int
+    provider_tokens_remaining: int | None = None
+    cumulative_provider_model_tokens: int | None = None
+
+
+class CriticDiagnostics(BaseModel):
+    failed_stage: Literal["provider_configuration", "retrieval", "context_assembly", "dependency_validation",
+                          "provider_request", "response_validation", "persistence"] | None = None
+    validation_rule: str | None = None
+    output_field: str | None = None
+    rate_limit_origin: Literal["local_preflight", "provider_429"] | None = None
+    token_headroom: int | None = None
+    attempts: list[CriticAttempt] = Field(default_factory=list)
+    violations: list[CriticViolation] = Field(default_factory=list, max_length=MAX_CRITIC_VIOLATIONS)
+    violation_count: int = 0
+    violations_truncated: bool = False
+
+
 class CriticAssessment(BaseModel):
     assessment_id: str
     gap_id: str
@@ -152,12 +306,15 @@ class CriticAssessment(BaseModel):
     failure_reason: str | None = None
     retry_after_seconds: int | None = Field(default=None, ge=0)
     result: CriticResult | None = None
+    contract_details: CriticContractDetails | None = None
     original_premises: dict[str, str]
     evidence: list[EvidenceItem] = Field(default_factory=list)
     retrieval_config: RetrievalConfig
     retrieval: RetrievalCoverage | None = None
     feasibility_status: FeasibilityStatus = "unavailable"
     feasibility_assessment_id: str | None = None
+    feasibility_result_fingerprint: str | None = None
+    diagnostics: CriticDiagnostics | None = None
     model_name: str
     provider: str
     prompt_version: str

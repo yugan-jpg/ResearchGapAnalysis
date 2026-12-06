@@ -81,26 +81,34 @@ class VectorIndexHealthCache:
         self._lock = threading.Lock()
         self._cached = None
 
-    def get(self, database, index_name, dimensions, ttl_seconds):
-        with self._lock:
+    def get(self, database, index_name, dimensions, ttl_seconds, wait_seconds=None):
+        if wait_seconds is None:
+            self._lock.acquire()
+        elif not self._lock.acquire(timeout=wait_seconds):
+            from app.modules.embeddings.errors import VectorSearchError
+
+            raise VectorSearchError("Vector index validation is still in progress.")
+        try:
             key = (getattr(database, "client", database), database.name, index_name, dimensions)
             now = self._clock()
             if self._cached is None or self._cached[0] != key or now >= self._cached[1]:
                 checked = validate_vector_index(database, index_name, dimensions)
                 self._cached = (key, self._clock() + ttl_seconds, checked)
             return dict(self._cached[2])
+        finally:
+            self._lock.release()
 
 
 vector_index_health_cache = VectorIndexHealthCache()
 
 
-def require_vector_index(database, settings, required_paths=None):
+def require_vector_index(database, settings, required_paths=None, wait_seconds=None):
     """Fail before a vector query when cached metadata shows configuration drift."""
     from app.modules.embeddings.errors import VectorSearchError
 
     health = vector_index_health_cache.get(
         database, settings.vector_search_index_name, settings.embedding_dimensions,
-        settings.vector_index_health_cache_seconds,
+        settings.vector_index_health_cache_seconds, wait_seconds=wait_seconds,
     )
     if not health["ready"]:
         issues = health["issues"]

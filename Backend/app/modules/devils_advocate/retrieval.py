@@ -1,6 +1,7 @@
 """Retrieve a bounded set of exact, trusted claims from the existing Atlas index."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import zip_longest
 import time
@@ -12,12 +13,12 @@ from app.db.vector_index import require_vector_index
 from app.modules.claim_extraction.quality import normalize_claim
 from app.modules.claim_extraction.selection import trusted_claims
 from app.modules.contradiction_detection.repository import _digest
-from app.modules.embeddings.errors import EmbeddingError
+from app.modules.embeddings.errors import EmbeddingDeadline, EmbeddingError
 from app.modules.embeddings.repository import EmbeddingRepository
-from app.modules.embeddings.service import get_embedding_service
+from app.modules.embeddings.service import cosine_similarity, get_embedding_service
 from app.schemas.devils_advocate import EvidenceItem, RetrievalConfig, RetrievalCoverage
 
-RETRIEVAL_VERSION = "critic-retrieval-v1"
+RETRIEVAL_VERSION = "critic-retrieval-v3"
 QUERY_CHARS = 450
 CONTEXT_RADIUS = 240
 
@@ -29,7 +30,9 @@ def retrieval_config(settings):
         candidate_multiplier=settings.vector_search_candidate_multiplier, max_queries=settings.critic_retrieval_queries,
         top_k=settings.critic_retrieval_top_k, max_claims=settings.critic_retrieval_max_claims,
         claims_per_paper=settings.critic_retrieval_claims_per_paper,
-        timeout_seconds=settings.critic_retrieval_timeout_seconds, context_bytes=settings.critic_max_context_bytes,
+        timeout_seconds=settings.critic_retrieval_timeout_seconds,
+        embedding_readiness_timeout_seconds=settings.embedding_readiness_timeout_seconds,
+        context_bytes=settings.critic_max_context_bytes,
     )
 
 
@@ -74,83 +77,171 @@ def evidence_current(database, evidence, mode):
 
 
 def focused_queries(gap, premises, maximum):
-    priority = []
-    if gap.limitation_analysis:
-        analysis = gap.limitation_analysis
-        priority = [*analysis.unsupported_assumptions[:1], analysis.affected_inference]
-    texts = (gap.research_question, gap.description, *priority, *premises.values(), gap.unresolved_question)
+    analysis = gap.limitation_analysis
+    assumptions = set(analysis.unsupported_assumptions) if analysis else set()
+    focus = analysis.affected_inference if analysis else gap.unresolved_question
+    texts = (gap.research_question, focus, gap.description, *premises.values())
     distinct = {}
     for text in texts:
+        if text in assumptions:
+            continue
         query = " ".join(text.split())[:QUERY_CHARS]
-        if query:
-            distinct.setdefault(normalize_claim(query), query)
+        terms = frozenset(normalize_claim(query).split())
+        if terms:
+            distinct.setdefault(terms, query)
     return list(distinct.values())[:maximum]
 
 
-def _coverage(status, searched_at, planned, reports, limitations, *, eligible=0, raw=0, excluded=0):
-    return RetrievalCoverage(status=status, searched_at=searched_at, queries_planned=planned,
-                             queries_completed=len(reports), queries_at_limit=sum(at_limit for _, at_limit in reports),
-                             eligible_chunks=eligible, contextual_only_chunks=raw, excluded_chunks=excluded,
-                             included_claims=0, limitations=sorted(limitations))
-
-
-def retrieve(database, settings, config, mode, queries, original, embedder=None):
-    """Search the question and premises, interleave ranks, and admit claims through trusted_claims."""
-    started = datetime.now(timezone.utc)
-    deadline = time.monotonic() + config.timeout_seconds
-    reports, limitations = [], set()
+@contextmanager
+def stage_time(coverage, stage, clock=time.monotonic):
+    started = clock()
     try:
-        with timeout(config.timeout_seconds):
-            require_vector_index(database, settings, {"embedding", "embedding_status", "embedding_model", "embedding_dimensions"})
-        vectors = (embedder or get_embedding_service()).embed_texts(queries)
-    except (EmbeddingError, PyMongoError, RuntimeError):
-        return [], _coverage("failed", started, len(queries), reports, {"retrieval_unavailable"})
+        yield
+    finally:
+        coverage.stage_ms[stage] = coverage.stage_ms.get(stage, 0) + max(0, round((clock() - started) * 1000))
 
+
+def _remaining(deadline, clock):
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise EmbeddingDeadline("The ready retrieval deadline elapsed.")
+    return remaining
+
+
+def _encode(embedder, texts, deadline, clock):
+    _remaining(deadline, clock)
+    timed = getattr(embedder, "embed_texts_until", None)
+    vectors = timed(texts, deadline, clock=clock) if timed else embedder.embed_texts(texts)
+    _remaining(deadline, clock)
+    return vectors
+
+
+def retrieve(database, settings, config, mode, queries, original, embedder=None, *, clock=time.monotonic):
+    """Search claims using a separate readiness wait and a single ready-search deadline."""
+    coverage = RetrievalCoverage(status="failed", execution="not_started", searched_at=datetime.now(timezone.utc),
+                                 queries_planned=len(queries), queries_attempted=0, queries_completed=0, queries_at_limit=0,
+                                 eligible_chunks=0, contextual_only_chunks=0, excluded_chunks=0, included_claims=0,
+                                 claims_considered=0, claims_selected=0, limitations=[])
+    embedder = embedder if embedder is not None else get_embedding_service()
+    coverage.embedding_before = getattr(embedder, "readiness", "unknown")
+    try:
+        with stage_time(coverage, "initialization", clock):
+            if ensure_ready := getattr(embedder, "ensure_ready", None):
+                ensure_ready(config.embedding_readiness_timeout_seconds or settings.embedding_readiness_timeout_seconds)
+    except (EmbeddingError, RuntimeError):
+        coverage.failed_stage = "initialization"
+        coverage.limitations = ["embedding_initialization_unavailable"]
+        return [], coverage
+    finally:
+        coverage.embedding_after = getattr(embedder, "readiness", "unknown")
+
+    deadline = clock() + config.timeout_seconds
+    coverage.execution = "failed"
+    try:
+        remaining = _remaining(deadline, clock)
+        with stage_time(coverage, "index_validation", clock), timeout(remaining):
+            require_vector_index(database, settings, {"embedding", "embedding_status", "embedding_model", "embedding_dimensions"},
+                                 remaining)
+    except (EmbeddingError, PyMongoError, RuntimeError):
+        coverage.failed_stage = "index_validation"
+        reason = "retrieval_deadline" if clock() >= deadline else "index_validation_failed"
+        coverage.limitations = [reason, "retrieval_unavailable"]
+        return [], coverage
+    try:
+        with stage_time(coverage, "encoding", clock):
+            vectors = _encode(embedder, queries, deadline, clock)
+    except (EmbeddingError, RuntimeError) as error:
+        coverage.failed_stage = "encoding"
+        reason = "retrieval_deadline" if isinstance(error, EmbeddingDeadline) else "embedding_encoding_failed"
+        coverage.limitations = [reason, "retrieval_unavailable"]
+        return [], coverage
+
+    reports, limitations = _search(database, config, vectors, deadline, coverage, clock)
+    if not reports:
+        coverage.failed_stage = "atlas_search"
+        coverage.limitations = sorted(limitations | {"retrieval_unavailable"})
+        return [], coverage
+    coverage.execution = "completed" if len(reports) == len(queries) else "partial"
+    if coverage.execution == "partial":
+        coverage.failed_stage = "atlas_search"
+        if not limitations:
+            limitations.add("query_failed")
+    ranked = list(dict.fromkeys(hit for round_hits in zip_longest(*(hits for hits, _ in reports))
+                                for hit in round_hits if hit is not None))
+
+    claims = []
+    stage = "trusted_claim_selection"
+    try:
+        if ranked:
+            with stage_time(coverage, stage, clock), timeout(_remaining(deadline, clock)):
+                pool = _trusted_hits(database, mode, ranked, reports, original, config, coverage, limitations)
+            if pool:
+                stage = "claim_ranking"
+                with stage_time(coverage, stage, clock):
+                    claim_vectors = _encode(embedder, [row["claim_text"] for row in pool], deadline, clock)
+                    winning_claims = _rank_claims(pool, claim_vectors, vectors, config.max_claims)
+                if len(pool) > config.max_claims:
+                    limitations.add("claim_limit")
+                    coverage.omissions["retrieved_claim_limit"] = len(pool) - config.max_claims
+                stage = "trusted_claim_selection"
+                with stage_time(coverage, stage, clock), timeout(_remaining(deadline, clock)):
+                    for row in winning_claims:
+                        item = claim_evidence(database, row, reference=f"R{len(claims) + 1}", origin="retrieved")
+                        if item is None:
+                            limitations.add("retrieved_source_changed")
+                        else:
+                            claims.append(item)
+    except (PyMongoError, EmbeddingError, RuntimeError) as error:
+        coverage.failed_stage = coverage.failed_stage or stage
+        ran_out = isinstance(error, EmbeddingDeadline) or clock() >= deadline
+        limitations.add("retrieval_deadline" if ran_out else "claim_selection_failed")
+    if clock() >= deadline:
+        limitations.add("retrieval_deadline")
+    incomplete = limitations - {"unverified_retrieved_passages"}
+    if coverage.execution == "completed" and coverage.failed_stage and not claims:
+        coverage.status = "failed"
+    elif incomplete or (coverage.contextual_only_chunks and not claims):
+        coverage.status = "incomplete"
+    else:
+        coverage.status = "complete" if claims else "empty"
+    coverage.claims_selected = len(claims)
+    coverage.selected_claims_by_paper = dict(Counter(item.paper_id for item in claims))
+    coverage.limitations = sorted(limitations)
+    return claims, coverage
+
+
+def _search(database, config, vectors, deadline, coverage, clock):
     filters = {"embedding_status": "ready", "embedding_model": config.embedding_model,
                "embedding_dimensions": config.embedding_dimensions}
     repository = EmbeddingRepository(database)
-    for vector in vectors:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            limitations.add("retrieval_deadline")
-            break
-        try:
-            with timeout(remaining):
-                hits = repository.vector_search(vector, config.vector_index, config.top_k,
-                                                config.top_k * config.candidate_multiplier, embedding_filter=filters)
-        except (EmbeddingError, PyMongoError, RuntimeError):
-            limitations.add("query_failed")
-            continue
-        # Separate rank from evidence eligibility and never pass the indexed text to the critic.
-        identities = [(hit["paper_id"], hit["chunk_id"]) for hit in hits[:config.top_k]
-                      if isinstance(hit.get("paper_id"), str) and isinstance(hit.get("chunk_id"), str)]
-        reports.append((identities, len(hits) >= config.top_k))
-
-    if not reports:
-        return [], _coverage("failed", started, len(queries), reports, limitations | {"retrieval_unavailable"})
-    if len(reports) != len(queries) and not limitations:
-        limitations.add("query_failed")
-    ranked = list(dict.fromkeys(hit for round_hits in zip_longest(*(hits for hits, _ in reports))
-                                for hit in round_hits if hit is not None))
-    if not ranked:
-        status = "incomplete" if limitations else "empty"
-        return [], _coverage(status, started, len(queries), reports, limitations)
-
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return [], _coverage("incomplete", started, len(queries), reports, limitations | {"retrieval_deadline"})
-    try:
-        with timeout(remaining):
-            claims, eligible, raw, excluded = _trusted_hits(database, mode, ranked, reports, original, config, limitations)
-    except PyMongoError:
-        return [], _coverage("incomplete", started, len(queries), reports, limitations | {"query_failed"})
-    incomplete = limitations - {"unverified_retrieved_passages"}
-    status = "incomplete" if incomplete or (raw and not claims) else "complete" if claims else "empty"
-    return claims, _coverage(status, started, len(queries), reports, limitations, eligible=eligible,
-                             raw=raw, excluded=excluded)
+    reports, limitations = [], set()
+    with stage_time(coverage, "atlas_search", clock):
+        for vector in vectors:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                limitations.add("retrieval_deadline")
+                break
+            coverage.queries_attempted += 1
+            try:
+                with timeout(remaining):
+                    hits = repository.vector_search(vector, config.vector_index, config.top_k,
+                                                    config.top_k * config.candidate_multiplier, embedding_filter=filters)
+            except (EmbeddingError, PyMongoError, RuntimeError):
+                if clock() >= deadline:
+                    limitations.add("retrieval_deadline")
+                    break
+                limitations.add("query_failed")
+                continue
+            # The index contributes identifiers and rank, not evidence text.
+            identities = [(hit["paper_id"], hit["chunk_id"]) for hit in hits[:config.top_k]
+                          if isinstance(hit.get("paper_id"), str) and isinstance(hit.get("chunk_id"), str)]
+            reports.append((identities, len(hits) >= config.top_k))
+    coverage.queries_completed = len(reports)
+    coverage.queries_at_limit = sum(at_limit for _, at_limit in reports)
+    return reports, limitations
 
 
-def _trusted_hits(database, mode, ranked, reports, original, config, limitations):
+def _trusted_hits(database, mode, ranked, reports, original, config, coverage, limitations):
     paper_ids = list({paper_id for paper_id, _ in ranked})
     papers = {paper["paper_id"] for paper in database.papers.find(
         {"paper_id": {"$in": paper_ids}, "provenance": mode}, {"paper_id": 1})}
@@ -170,30 +261,39 @@ def _trusted_hits(database, mode, ranked, reports, original, config, limitations
             by_chunk[(paper_id, row["chunk_id"])].append(row)
 
     seen_ids = {item.claim_id for item in original}
-    seen_quotes = {normalize_claim(item.quote) for item in original if item.kind == "trusted_claim"}
-    claims = []
-    # Take one claim per ranked chunk before considering additional claims from those chunks.
+    seen_passages = {(item.paper_id, item.chunk_id, item.page_number, item.quote)
+                     for item in original if item.kind == "trusted_claim"}
+    pool, duplicates = [], 0
     for group in zip_longest(*(by_chunk[hit] for hit in ranked if hit in by_chunk)):
         for row in group:
             if row is None:
                 continue
-            quote_key = normalize_claim(row["supporting_evidence"])
-            if row["claim_id"] in seen_ids or quote_key in seen_quotes:
+            passage = (row["paper_id"], row["chunk_id"], row["page_number"], row["supporting_evidence"])
+            if row["claim_id"] in seen_ids or passage in seen_passages:
+                duplicates += 1
                 continue
-            if len(claims) >= config.max_claims:
-                limitations.add("claim_limit")
-                break
-            item = claim_evidence(database, row, reference=f"R{len(claims) + 1}", origin="retrieved")
-            if item is None:
-                limitations.add("retrieved_source_changed")
-                continue
-            claims.append(item)
-            seen_ids.add(item.claim_id)
-            seen_quotes.add(quote_key)
-        if "claim_limit" in limitations:
-            break
-    eligible = sum(map(len, by_paper.values()))
-    raw = eligible - len(by_chunk)
-    if raw:
+            pool.append(row)
+            seen_ids.add(row["claim_id"])
+            seen_passages.add(passage)
+    coverage.eligible_chunks = sum(map(len, by_paper.values()))
+    coverage.contextual_only_chunks = coverage.eligible_chunks - len(by_chunk)
+    coverage.excluded_chunks = len(ranked) - coverage.eligible_chunks
+    coverage.claims_considered = len(pool)
+    coverage.eligible_claims_by_paper = dict(Counter(row["paper_id"] for row in pool))
+    if duplicates:
+        coverage.omissions["duplicate_claims"] = duplicates
+    if coverage.contextual_only_chunks:
         limitations.add("unverified_retrieved_passages")
-    return claims, eligible, raw, len(ranked) - eligible
+    return pool
+
+
+def _rank_claims(pool, claim_vectors, query_vectors, maximum):
+    scored = [(max(cosine_similarity(vector, query) for query in query_vectors), order, row)
+              for order, (row, vector) in enumerate(zip(pool, claim_vectors, strict=True))]
+    selected, by_paper = [], Counter()
+    while scored and len(selected) < maximum:
+        best = min(scored, key=lambda entry: (-entry[0], by_paper[entry[2]["paper_id"]], entry[1]))
+        scored.remove(best)
+        selected.append(best[2])
+        by_paper[best[2]["paper_id"]] += 1
+    return selected

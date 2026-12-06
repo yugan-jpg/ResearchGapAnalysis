@@ -62,6 +62,18 @@ def request_token_estimate(payload, fallback_output_tokens):
     return input_estimate + payload.get("max_completion_tokens", payload.get("max_tokens", fallback_output_tokens))
 
 
+def _attempt_usage(usage, estimate, reserved, remaining, cumulative):
+    usage = usage if isinstance(usage, dict) else {}
+    counts = {}
+    for field, key in (("input_tokens", "prompt_tokens"), ("completion_tokens", "completion_tokens"),
+                       ("total_tokens", "total_tokens")):
+        value = usage.get(key)
+        if type(value) is int and value >= 0:
+            counts[field] = value
+    return {**counts, "estimated_input_tokens": estimate - reserved, "reserved_completion_tokens": reserved,
+            "provider_tokens_remaining": remaining, "cumulative_provider_model_tokens": cumulative}
+
+
 def _log_rate_limit(provider, model, origin, estimated_tokens, reserved_completion, headroom):
     logger.warning("Provider=%s model=%s rate_limit_origin=%s estimated_input_tokens=%d reserved_completion_tokens=%d "
                    "available_token_headroom=%s", provider, model, origin, estimated_tokens - reserved_completion,
@@ -92,7 +104,7 @@ class QwenClaimClient:
     def structured_completion(self, messages: list[dict[str, str]], response_format: dict, *,
                               max_completion_tokens: int | None = None, deadline: float | None = None,
                               model_name: str | None = None, reasoning_effort: str | None = None,
-                              completion_token_field: str = "max_completion_tokens") -> str:
+                              completion_token_field: str = "max_completion_tokens", on_attempt=None) -> str:
         """Request a structured chat message using the shared monitored transport."""
         model_name = model_name or self.settings.llm_model_name
         self._validate_configuration(model_name)
@@ -101,7 +113,10 @@ class QwenClaimClient:
                                      completion_token_field=completion_token_field)
         try:
             # Bounded structured tasks own their attempts across all failure types.
-            body = self._request(payload) if deadline is None else self._request(payload, deadline=deadline)
+            if on_attempt is not None:
+                body = self._request(payload, deadline=deadline, on_attempt=on_attempt)
+            else:
+                body = self._request(payload) if deadline is None else self._request(payload, deadline=deadline)
         except ClaimResponseValidationError as error:
             stage = "provider_json_validate_failed" if error.reason == "provider_json_validate_failed" else "response_envelope_json"
             logger.warning("Structured validation stage=%s", stage)
@@ -181,7 +196,7 @@ class QwenClaimClient:
                 }]
                 self._sleep(min(2 ** attempt, 8))
 
-    def _request(self, payload: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
+    def _request(self, payload: dict[str, Any], *, deadline: float | None = None, on_attempt=None) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
         key = self.settings.llm_api_key.get_secret_value()
         auth_value = f"{self.settings.llm_api_auth_prefix.strip()} {key}".strip()
@@ -211,19 +226,24 @@ class QwenClaimClient:
                                 response = client.post(self.settings.llm_api_url, headers=headers, json=payload)
                     except (httpx.HTTPError, TimeoutError):
                         usage_monitor.observe(model, {}, None, estimate, provider=provider)
+                        if on_attempt is not None:
+                            on_attempt(_attempt_usage(None, estimate, reserved_completion, None,
+                                                      usage_monitor.reported_total(provider, model)))
                         raise
                     try:
                         body = response.json()
                     except ValueError:
                         body = None
-                    provider_headroom = usage_monitor.observe(
-                        model, response.headers, body.get("usage") if isinstance(body, dict) else None, estimate,
-                        provider=provider)
+                    usage = body.get("usage") if isinstance(body, dict) else None
+                    provider_headroom = usage_monitor.observe(model, response.headers, usage, estimate, provider=provider)
+                    if on_attempt is not None:
+                        on_attempt(_attempt_usage(usage, estimate, reserved_completion, provider_headroom,
+                                                  usage_monitor.reported_total(provider, model)))
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("Structured request deadline elapsed.")
             except QuotaPreflightError as error:
                 _log_rate_limit(provider, model, "local_preflight", estimate, reserved_completion, error.headroom)
-                raise LLMRateLimitError(str(error), origin="local_preflight") from error
+                raise LLMRateLimitError(str(error), origin="local_preflight", headroom=error.headroom) from error
             except ValueError as error:
                 raise LLMRateLimitError(str(error)) from error
             except (httpx.TimeoutException, TimeoutError) as error:
@@ -247,11 +267,11 @@ class QwenClaimClient:
                     delay = retry_after if retry_after is not None else 2**attempt
                     if delay > self.settings.groq_max_throttle_wait_seconds:
                         raise LLMRateLimitError("The provider requested a retry later. Please try again later.",
-                                                origin="provider_429", retry_after=retry_after)
+                                                origin="provider_429", retry_after=retry_after, headroom=provider_headroom)
                     self._sleep(max(0, delay) + random.uniform(0, 0.5))
                     continue
                 raise LLMRateLimitError("The model provider is rate limiting requests. Please try again later.",
-                                        retryable=True, retry_after=retry_after, origin="provider_429")
+                                        retryable=True, retry_after=retry_after, origin="provider_429", headroom=provider_headroom)
             if response.status_code >= 500:
                 if attempt < retries:
                     logger.warning("Groq model=%s provider unavailable; retry %d of %d", model, attempt + 1, retries)

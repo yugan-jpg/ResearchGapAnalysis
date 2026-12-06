@@ -36,7 +36,7 @@ def failure_reason(error):
 
 
 def acquire(collection, key, fields, settings, *, generation=False, timeout_seconds=None,
-            reusable_statuses=("completed",)):
+            reusable_statuses=("completed",), identity_fields=()):
     now = datetime.now(timezone.utc)
     lease = uuid4().hex
     # Covers bounded provider retries and quota waits; abandoned work can be retried.
@@ -54,6 +54,8 @@ def acquire(collection, key, fields, settings, *, generation=False, timeout_seco
     except DuplicateKeyError:
         pass
     existing = collection.find_one({"_id": key})
+    if existing and any(existing.get(field) != fields.get(field) for field in identity_fields):
+        raise WorkInProgress("Another evaluation reserved this revision. Retry the request.")
     if existing and existing.get("status") in reusable_statuses:
         return existing, False
     result = collection.find_one_and_update(

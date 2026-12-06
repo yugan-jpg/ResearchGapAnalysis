@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     embedding_dimensions: int = Field(default=384, ge=1, le=4_096)
     embedding_batch_size: int = Field(default=16, ge=1, le=128)
     embedding_device: str = Field(default="cpu")
+    embedding_readiness_timeout_seconds: int = Field(default=60, ge=1, le=300)
     vector_search_index_name: str = Field(default="paper_chunks_vector_index")
     vector_search_candidate_multiplier: int = Field(default=10, ge=1, le=100)
     vector_index_health_cache_seconds: int = Field(default=60, ge=5, le=3600)

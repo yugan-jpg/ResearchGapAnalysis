@@ -233,6 +233,47 @@ Retrieves the adversarial evaluation history of a research gap candidate.
 
 Retrieves an individual assessment, including its verdict, scientific objections, evidence references, and revision recommendations.
 
+#### Manual Swagger validation
+
+Run these checks only in the intended validation environment. The automated suite uses mocks. Choose a saved, current Phase 7 candidate from `GET /api/research-gaps?provenance_mode=genuine`. Confirm `current: true` with `GET /api/research-gaps/{gap_id}?provenance_mode=genuine`.
+
+The critic waits up to `EMBEDDING_READINESS_TIMEOUT_SECONDS` for the shared encoder. The default is 60 seconds, and the accepted range is 1–300 whole seconds. After readiness, `CRITIC_RETRIEVAL_TIMEOUT_SECONDS` provides a fresh 20-second budget for index validation, encoding, Atlas queries, and claim selection. To apply changes to `Backend/.env`, stop Uvicorn with `Ctrl+C` and restart it from `Backend` in PowerShell.
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+**Stage 1 — Cold and warm retrieval only.** From `Backend`, start a fresh diagnostic process with the current gap ID.
+
+```powershell
+$gapId = '<current-gap-id>'
+.\.venv\Scripts\python.exe scripts\diagnose_critic_retrieval.py $gapId --provenance-mode genuine
+```
+
+The CLI retrieves and packs evidence twice using a single local encoder instance and the configured Atlas index. It performs read-only database operations, uses no critic quota, and creates no assessment. The first probe reports the actual cold readiness state. The second waits for readiness, then measures the warmed search in the same process. `--warm-wait-seconds` controls the separate wait between probes and defaults to 90. If the first request times out waiting for initialization, local model loading may still be running. A timed-out encode also retains its shared encoder slot until it finishes.
+
+Compare `retrieval_config.embedding_readiness_timeout_seconds` and `retrieval_config.timeout_seconds` with `embedding_before`, `embedding_after`, `stage_ms`, `failed_stage`, `execution`, and `limitations`. If the readiness wait expires, Swagger returns HTTP 503 with `embedding_initialization_unavailable`, `failed_stage: initialization` in `retrieval`, and zero queries attempted. A deadline after readiness appears under `retrieval_deadline` in the retrieval limitations. Review `queries_completed`, `queries_at_limit`, `eligible_claims_by_paper`, `selected_claims_by_paper`, the packed claim identifiers, and `omissions`. The per-paper selected counts describe ranking before the context budget is applied. Four completed queries describe execution within the indexed corpus. Trusted-claim limits, provenance filtering, and context omissions can still leave coverage incomplete.
+
+**Stage 2 — One critic evaluation.** After the offline contract regressions pass, confirm that the candidate and evidence are still current and check quota headroom for the evidence payload, prompt, schema, request wrapper, and configured completion reservation. The prior successful cold and warm retrieval observations stand. Start the updated backend and open [Swagger UI](http://127.0.0.1:8000/docs). Use `POST /api/research-gaps/{gap_id}/devils-advocate` for the candidate.
+
+```json
+{"provenance_mode":"genuine"}
+```
+
+To deliberately run a successor of an existing assessment, send the same POST with the predecessor ID instead.
+
+```json
+{"provenance_mode":"genuine","reevaluate_from":"<prior-assessment-id>"}
+```
+
+The successor is tied to the requested predecessor and the current inputs. Repeating that pair reuses its existing revision, including recorded failures. For the same inputs, explicitly selecting an expired processing assessment reclaims that assessment ID and lease. If the inputs changed, the request creates or reuses a successor linked to the prior ID. A live lease can return HTTP 409. Use `X-Assessment-ID` and `X-Assessment-Reused` to confirm whether the request used a new evaluation.
+
+Read `GET /api/research-gaps/{gap_id}/devils-advocate/assessments/{assessment_id}?provenance_mode=genuine` for the recorded outcome. Confirm `prompt_version: devils-advocate-v3` and, for a completed assessment, `contract_details.version: critic-contract-v3`. Capture HTTP status, `result.verdict` when present, `retrieval.status`, evidence aliases and exact citations, `feasibility_status`, and `diagnostics`. `diagnostics.attempts` distinguishes provider-reported input, completion, and total tokens from estimated input, reserved completion, and the running provider/model total. For failures, record `failed_stage`, `validation_rule`, `output_field`, `violations`, `violation_count`, `violations_truncated`, `rate_limit_origin`, and `token_headroom` when available. The default is one provider dispatch, with zero retries. If this dispatch fails, review the aggregate diagnostics offline before undertaking any further validation. An incomplete search permits uncertainty or findings grounded in direct trusted primary evidence. An unfavorable verdict can be a successful scientific critique. [Scientific contract matrix](critic-contract.md)
+
+**Stage 3 — Distinct decisive evidence.** Use a different current genuine candidate whose trusted sources directly support or refute a material premise. Check that the cited quotation, page, source role, population, and method actually match the conclusion. Verify that evidence-based revision or rejection follows from the cited study even if retrieval coverage is incomplete. Document misses and abstentions along with defensible findings. A successful HTTP response demonstrates operation. Genuine comparison-driven discovery still requires a defensible candidate grounded in a verified comparison.
+
+Historical assessments remain readable, with response redaction when original source provenance is no longer eligible. `retrieval_config.embedding_readiness_timeout_seconds` is null for assessments created before the independent budget was recorded. This validation protocol has to be exercised in the intended live environment before operational readiness can be established.
+
 ---
 
 **API Documentation:** [Swagger UI](http://127.0.0.1:8000/docs)

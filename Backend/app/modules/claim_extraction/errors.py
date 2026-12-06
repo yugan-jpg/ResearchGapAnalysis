@@ -17,11 +17,12 @@ class LLMRateLimitError(ClaimExtractionError):
     """The hosted LLM provider rejected the request due to rate limiting."""
 
     def __init__(self, message: str, *, retryable: bool = False, retry_after: float | None = None,
-                 origin: Literal["local_preflight", "provider_429"] | None = None):
+                 origin: Literal["local_preflight", "provider_429"] | None = None, headroom: int | None = None):
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
         self.origin = origin
+        self.headroom = headroom
 
 
 class LLMProviderError(ClaimExtractionError):

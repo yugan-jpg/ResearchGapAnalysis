@@ -25,10 +25,11 @@ class DuplicateCandidates(ValueError):
 class ScientificValidationError(ValueError):
     """A domain rule with a fixed identifier and model-safe guidance."""
 
-    def __init__(self, code, guidance):
+    def __init__(self, code, guidance, *, field_path=None):
         super().__init__(code)
         self.code = code
         self.guidance = guidance
+        self.field_path = field_path
 
 
 def _schema_diagnostics(issues, response_format):
@@ -57,12 +58,14 @@ def generation_parameters(settings):
 
 def structured(client: QwenClaimClient, settings, model, name, instructions, payload, validate, sleep=time.sleep,
                *, generation=False, comparison_generation=False, assessment_timeout_seconds=None, clock=time.monotonic,
-               json_mode=False, completion_options=None, assessment_name="feasibility assessment"):
-    response_format = strict_response_format(model, name)
+               json_mode=False, completion_options=None, assessment_name="feasibility assessment",
+               response_format=None, on_validation_failure=None, parse_response=None, on_contract_failure=None,
+               json_contract=None):
+    response_format = response_format or strict_response_format(model, name)
     provider_format = response_format
     if json_mode:
-        instructions += "\nReturn one JSON object conforming to this schema:\n" + json.dumps(
-            response_format["json_schema"]["schema"], separators=(",", ":"))
+        instructions += json_contract or ("\nReturn one JSON object conforming to this schema:\n" + json.dumps(
+            response_format["json_schema"]["schema"], separators=(",", ":")))
         provider_format = {"type": "json_object"}
     messages = structured_messages(instructions, payload)
     options = {}
@@ -93,6 +96,7 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
         candidate_count = None
         detail = ""
         guidance = ""
+        field_path = None
         try:
             raw = client.structured_completion(messages, provider_format, **options)
         except (LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError) as error:
@@ -116,35 +120,48 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
         except ClaimResponseValidationError as error:
             reason = error.reason if error.reason in PROVIDER_VALIDATION_REASONS else "malformed_provider_response"
         else:
+            parsed = False
             try:
-                result = model.model_validate_json(raw)
-            except ValidationError as error:
-                issues = error.errors(include_input=False, include_context=False, include_url=False)
-                reason = ("malformed_provider_response" if any(issue["type"] == "json_invalid" for issue in issues)
-                          else "response_schema_rejected")
-                if targeted_feedback:
-                    detail = _schema_diagnostics(issues, response_format)
-            else:
+                result = parse_response(raw) if parse_response is not None else model.model_validate_json(raw)
+                parsed = True
                 candidates = getattr(result, "candidates", None)
                 candidate_count = len(candidates) if candidates is not None else None
-                try:
-                    validate(result)
-                except DuplicateCandidates:
-                    reason = "duplicate_candidates"
-                    guidance = "Return distinct research questions without repetitions."
-                except ScientificValidationError as error:
-                    reason = "candidate_validation_rejected" if comparison_generation else "scientific_validation_rejected"
-                    detail, guidance = error.code, error.guidance
-                except ValueError:
+                validate(result)
+            except ValidationError as error:
+                if parsed:
                     reason = "candidate_validation_rejected"
                 else:
-                    if deadline is not None and clock() >= deadline:
-                        raise LLMTimeoutError(deadline_message)
-                    return result
+                    issues = error.errors(include_input=False, include_context=False, include_url=False)
+                    reason = ("malformed_provider_response" if any(issue["type"] == "json_invalid" for issue in issues)
+                              else "response_schema_rejected")
+                    if targeted_feedback:
+                        detail = _schema_diagnostics(issues, response_format)
+                        if issues and reason == "response_schema_rejected":
+                            field_path = _schema_diagnostics(issues[:1], response_format).split(" (", 1)[0]
+            except DuplicateCandidates:
+                reason = "duplicate_candidates"
+                guidance = "Return distinct research questions without repetitions."
+            except ScientificValidationError as error:
+                if getattr(error, "structural", False):
+                    reason = "response_schema_rejected"
+                else:
+                    reason = "candidate_validation_rejected" if comparison_generation else "scientific_validation_rejected"
+                detail, guidance, field_path = error.code, error.guidance, error.field_path
+                if on_contract_failure is not None:
+                    on_contract_failure(error)
+            except ValueError:
+                reason = "candidate_validation_rejected"
+            else:
+                if deadline is not None and clock() >= deadline:
+                    raise LLMTimeoutError(deadline_message)
+                return result
         logger.warning("Structured response rejected task=%s reason=%s attempt=%d parsed_candidates=%s",
                        name, reason, attempt + 1, candidate_count)
         if targeted_feedback and detail:
             logger.warning("Structured validation task=%s attempt=%d details=%s", name, attempt + 1, detail)
+        if on_validation_failure is not None:
+            rule = detail if reason == "scientific_validation_rejected" else reason
+            on_validation_failure(rule, field_path)
         validation_failures += 1
         delay = min(2 ** attempt, 8)
         if (attempt + 1 >= attempts or validation_failures > validation_retries

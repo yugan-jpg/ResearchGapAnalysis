@@ -1,9 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+import time
+
 import mongomock
 import pytest
 from pydantic import ValidationError
 
 from app.modules.embeddings.backfill import EmbeddingBackfillService
-from app.modules.embeddings.errors import EmbeddingDimensionError, EmbeddingModelError
+from app.modules.embeddings.errors import EmbeddingDeadline, EmbeddingDimensionError, EmbeddingModelError, EmbeddingUnavailable
 from app.modules.embeddings.repository import EmbeddingRepository
 from app.modules.embeddings.service import LocalEmbeddingService
 from app.schemas.embeddings import BackfillRequest, SemanticSearchRequest
@@ -63,6 +67,59 @@ def test_reports_encoder_failures_without_exposing_driver_details() -> None:
 
     with pytest.raises(EmbeddingModelError, match="could not encode"):
         _embedder(BrokenModel()).embed_texts(["A scientific sentence."])
+
+
+def test_concurrent_cold_callers_share_loader_and_warm_model(monkeypatch):
+    model = FakeModel()
+    service = LocalEmbeddingService("model", 384, 16)
+    entered, release = Event(), Event()
+    calls = []
+
+    def load():
+        calls.append(1)
+        entered.set()
+        assert release.wait(3)
+        return model
+
+    monkeypatch.setattr(service, "_load_model", load)
+    assert service.readiness == "cold"
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        first = workers.submit(service.ensure_ready, 0.03)
+        try:
+            assert entered.wait(2)
+            second = workers.submit(service.ensure_ready, 0.03)
+            for caller in (first, second):
+                with pytest.raises(EmbeddingUnavailable, match="has not finished"):
+                    caller.result(timeout=2)
+            assert service.readiness == "loading" and calls == [1]
+        finally:
+            release.set()
+    assert service.ensure_ready(1) is model and service.readiness == "ready"
+    assert service.embed_texts(["warm"])[0] == service.embed_texts_until(["again"], time.monotonic() + 1)[0]
+    assert calls == [1]
+
+
+def test_encode_timeout_leaves_single_inflight_worker_until_completion():
+    entered, release = Event(), Event()
+
+    class BlockingModel(FakeModel):
+        def encode(self, sentences, **kwargs):
+            entered.set()
+            assert release.wait(3)
+            return super().encode(sentences, **kwargs)
+
+    model = BlockingModel()
+    service = _embedder(model)
+    try:
+        with pytest.raises(EmbeddingDeadline, match="while encoding"):
+            service.embed_texts_until(["in flight"], time.monotonic() + 0.05)
+        assert entered.wait(1) and not model.calls
+        with pytest.raises(EmbeddingDeadline, match="waiting for the encoder"):
+            service.embed_texts_until(["would overlap"], time.monotonic() + 0.05)
+    finally:
+        release.set()
+    assert service.embed_texts_until(["warm"], time.monotonic() + 1)
+    assert model.calls == [["in flight"], ["warm"]]
 
 
 def test_backfill_stores_embeddings_and_is_idempotent() -> None:

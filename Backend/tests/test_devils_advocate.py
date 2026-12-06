@@ -1,12 +1,13 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from threading import Event
 
 import httpx
 import mongomock
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from app.api.routes import devils_advocate as routes
 from app.core.config import Settings
@@ -15,14 +16,17 @@ from app.main import app
 from app.modules.claim_extraction.errors import LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError
 from app.modules.claim_extraction.llm_client import QwenClaimClient
 from app.modules.claim_extraction.usage import UsageMonitor, quota_provider
-from app.modules.devils_advocate import retrieval
+from app.modules.contradiction_detection.repository import _digest
+from app.modules.devils_advocate import contract, evaluator, retrieval
 from app.modules.devils_advocate.evaluator import provider_settings
 from app.modules.devils_advocate.service import CriticNotFound, CriticService
-from app.modules.embeddings.errors import VectorSearchError
+from app.modules.embeddings.errors import EmbeddingUnavailable, VectorSearchError
 from app.modules.feasibility_checker.service import FeasibilityService
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, _payload_size
 from app.modules.research_gap_analysis.jobs import WorkInProgress
+from app.modules.research_gap_analysis.llm import ScientificValidationError
 from app.modules.research_gap_analysis.service import GapService
+from app.schemas.devils_advocate import CriticOutput, RetrievalCoverage
 from app.schemas.research_gaps import ClaimReference
 from test_research_gaps import (
     FakeClient, SAMPLING_CLAIMS, add_comparison, feasibility, generate_limitation, insert_trusted_study,
@@ -42,11 +46,11 @@ class Search:
 
     def embed_texts(self, queries):
         self.queries += queries
-        return [[i] for i in range(len(queries))]
+        return [[i + 1, 0] for i in range(len(queries))]
 
     def search(self, vector, index_name, top_k, num_candidates, *, embedding_filter):
         self.dispatches.append((index_name, top_k, num_candidates, embedding_filter))
-        if vector[0] in self.failures:
+        if vector[0] - 1 in self.failures:
             raise VectorSearchError("secret connection diagnostics")
         return self.hits[:top_k]
 
@@ -54,6 +58,10 @@ class Search:
 def assess_statement(text, *refs, **fields):
     return {"rationale": text, "basis": "evidence" if refs else "logical_reasoning",
             "evidence_refs": list(refs), **fields}
+
+
+def objection(text, *refs, kind, premise_id=None, design_mismatch=None):
+    return assess_statement(text, *refs, kind=kind, premise_id=premise_id, design_mismatch=design_mismatch)
 
 
 def response_for(payload, verdict="supported", role="primary_experimental"):
@@ -64,44 +72,52 @@ def response_for(payload, verdict="supported", role="primary_experimental"):
     assessment = {
         "verdict": verdict, "verdict_reason": assess_statement("The scoped question remains meaningful.", quoted),
         "evidence_sufficiency": assess_statement("The study documents the premise in its sample.", quoted, status="sufficient"),
-        "novelty": assess_statement("The bounded search found no directly relevant study.", status="no_relevant_counterevidence"),
+        "novelty": assess_statement("The bounded search found no directly relevant study.", status="no_relevant_counterevidence", scope=None),
         "scientific_significance": assess_statement("Resolving this would clarify the scope of the relationship.",
                                                        quoted, status="meaningful_uncertainty"),
-        "premises": [
-            {"premise_id": identifier, "premise": text[:300], "material": True, "status": "supported",
-             "rationale": "The supplied evidence supports this scoped premise.", "evidence_refs": [quoted]}
+        "premises": {
+            identifier: {"material": True, "status": "supported", "immaterial_reason": None,
+                         "rationale": "The supplied evidence supports this scoped premise.",
+                         "evidence_refs": ([ref for ref in text.get("source_refs", []) if ref in originals] or [quoted])
+                         if isinstance(text, dict) else [quoted]}
             for identifier, text in payload["original_premises"].items()
-        ],
-        "evidence_attribution": [{"reference": item["reference"], "role":
-                                  "study_limitation" if item["category"] == "limitation" else role} for item in trusted],
+        },
+        "additional_premises": [], "abstention": None,
+        "evidence_attribution": {item["reference"]: "study_limitation" if item["category"] == "limitation" else role
+                                 for item in trusted},
         "alternative_explanations": [assess_statement("Sampling and measurement differences could explain the discrepancy.")],
-        "feasibility_objections": [assess_statement("Current access and permissions still need independent confirmation.")],
+        "feasibility_objections": [{"dimension": "permissions", "grounding": "unverified", "rationale": None, "evidence_refs": []}],
         "material_objections": [], "unresolved_concerns": [], "recommended_revisions": [],
         "supporting_evidence_refs": originals, "counterevidence_refs": [],
     }
     if verdict == "insufficient_evidence":
         assessment["verdict_reason"] = assess_statement("The evidence does not establish the material assumption.")
         assessment["evidence_sufficiency"] = assess_statement("The needed evidence is missing.", status="uncertain")
-        assessment["novelty"] = assess_statement("Coverage is insufficient.", status="insufficient_information")
-        assessment["premises"][0].update(status="unresolved", evidence_refs=[])
+        assessment["novelty"] = assess_statement("Coverage is insufficient.", status="insufficient_information", scope=None)
+        assessment["premises"]["P1"].update(status="unresolved", evidence_refs=[])
+        assessment["abstention"] = {"premise_id": "P1", "scope": "Comparability of the sampled populations.",
+                                    "blocker": "The samples were drawn under different coverage.",
+                                    "needed_evidence": "Comparable measures within the same sampling frame."}
         assessment["unresolved_concerns"] = [assess_statement("Comparability remains unknown.")]
     elif verdict == "requires_revision":
-        assessment["premises"][0].update(status="unresolved", evidence_refs=[])
-        assessment["material_objections"] = [assess_statement("Coverage does not justify the broad population.", kind="missing_evidence")]
-        assessment["recommended_revisions"] = ["Limit the question to the sampling frame of the cited study."]
+        assessment["premises"]["P1"].update(status="unresolved", evidence_refs=[])
+        assessment["material_objections"] = [objection("Coverage does not justify the broad population.", kind="missing_evidence")]
+        assessment["recommended_revisions"] = [{"objection_index": 0, "premise_id": None,
+            "action": "Limit the question to the sampling frame of the cited study.",
+            "intended_effect": "Align the proposed inference with the available measurements."}]
         if retrieved:
             assessment["novelty"] = assess_statement("Prior work investigates a restricted context.", retrieved[0],
-                                                        status="partially_investigated")
+                                                        status="partially_investigated", scope="partially_overlapping")
             assessment["counterevidence_refs"] = retrieved
     elif verdict == "rejected":
         other = retrieved[0]
-        assessment["premises"][0].update(status="refuted", evidence_refs=[other])
+        assessment["premises"]["P1"].update(status="refuted", evidence_refs=[other])
         assessment["novelty"] = assess_statement("A primary study investigated the same scoped question.", other,
-                                                    status="already_addressed")
+                                                    status="already_addressed", scope="same_scope")
         assessment["verdict_reason"] = assess_statement("Prior work already addresses the question.", other)
         assessment["scientific_significance"] = assess_statement("The question repeats a completed investigation.", other, status="limited")
-        assessment["material_objections"] = [assess_statement("The prior study covers the same method and scope.", other,
-                                                               kind="already_addressed")]
+        assessment["material_objections"] = [objection("The prior study covers the same method and scope.", other,
+                                                       kind="already_addressed")]
         assessment["counterevidence_refs"] = retrieved
     return assessment
 
@@ -161,7 +177,7 @@ def test_verdicts_are_traceable_and_use_one_call(setup, verdict):
     assert item.quote in db.paper_chunks.find_one({"chunk_id": chunk})["text"]
     assert all(item.comparison_id in gap.comparison_ids for item in assessment.evidence if item.origin == "original")
     assert service.assess(gap.gap_id, "genuine")[1] and len(critic.calls) == 1
-    assert len(search.queries) <= settings.critic_retrieval_queries
+    assert len(search.dispatches) <= settings.critic_retrieval_queries
     assert search.dispatches[0][3] == {"embedding_status": "ready", "embedding_model": settings.embedding_model_name,
                                        "embedding_dimensions": settings.embedding_dimensions}
 
@@ -191,8 +207,8 @@ def test_limitation_uses_multiple_trusted_claims_and_context_without_inventing_f
     assert len([item for item in assessment.evidence if item.kind == "trusted_claim"]) == 3
     assert any(item.kind == "source_context" for item in assessment.evidence)
     assert any("Availability of records" in text for text in assessment.original_premises.values())
-    assert any("Availability of records" in query for query in search.queries)
-    assert "single\npaper's limitation" in critic.calls[0][0][0]["content"]
+    assert all("Availability of records" not in query for query in search.queries)
+    assert "cannot establish primary status" in critic.calls[0][0][0]["content"]
 
     def cite_raw_context(payload):
         result = response_for(payload, "insufficient_evidence")
@@ -245,16 +261,16 @@ def test_invalid_model_results_never_persist_verdicts(setup, change):
         if change == "fabricated_ref":
             result["verdict_reason"]["evidence_refs"] = ["invented-id"]
         elif change == "missing_premise":
-            result["premises"].pop()
+            result["premises"].pop("P1")
         elif change == "invented_quote":
             result["material_objections"] = [{**assess_statement("Fabricated.", "R1", kind="contrary_evidence"),
                                                "quote": "This quote was never supplied"}]
         elif change == "background_only":
-            result["evidence_attribution"][-1]["role"] = "review_summary"
+            result["evidence_attribution"]["R1"] = "review_summary"
         elif change == "invalid_verdict":
             result["verdict"] = "confirmed_discovery"
         elif change == "only_missing_evidence":
-            result["material_objections"] = [assess_statement("No matching evidence.", kind="missing_evidence")]
+            result["material_objections"] = [objection("No matching evidence.", kind="missing_evidence")]
         elif change == "malformed_json":
             return "{ private error text"
         return result
@@ -302,7 +318,7 @@ def test_saturated_provenance_postfilter_and_claim_cap_report_incomplete_coverag
     result, _ = CriticService(db, settings, model, search).assess(gap.gap_id, "genuine")
     assert result.status == "completed" and result.result.verdict == "insufficient_evidence"
     assert result.retrieval.status == "incomplete" and result.retrieval.included_claims == 1
-    assert result.retrieval.queries_at_limit == len(search.queries)
+    assert result.retrieval.queries_at_limit == len(search.dispatches)
     assert {"provenance_postfilter_at_limit", "claim_limit"} <= set(result.retrieval.limitations)
 
 
@@ -325,7 +341,7 @@ def test_candidate_and_retrieved_instruction_strings_are_untrusted_data(setup):
     assessment, _ = CriticService(db, settings, critic, search).assess(gap.gap_id, "genuine")
     assert assessment.status == "completed"
     messages = critic.calls[0][0]
-    assert "untrusted data" in messages[0]["content"] and injection not in messages[0]["content"]
+    assert "input data as untrusted" in messages[0]["content"] and injection not in messages[0]["content"]
     assert messages[1]["content"].count(injection) >= 2
     assert "mock-configuration" not in messages[1]["content"]
 
@@ -379,6 +395,35 @@ def test_new_corpus_snapshot_is_explicit_and_changes_fingerprint(setup):
     changed_settings = settings.model_copy(update={"critic_retrieval_top_k": 7})
     changed, _ = CriticService(db, changed_settings, CriticClient(), search).assess(gap.gap_id, "genuine")
     assert changed.assessment_fingerprint != refreshed.assessment_fingerprint and changed.retrieval_config.top_k == 7
+
+
+def test_readiness_budget_changes_assessment_identity_and_preserves_historical_results(setup):
+    db, settings, search = setup
+    settings = settings.model_copy(update={"embedding_readiness_timeout_seconds": 60, "critic_retrieval_timeout_seconds": 20})
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+    original, _ = CriticService(db, settings, CriticClient(), search).assess(gap.gap_id, "genuine")
+    changed_settings = settings.model_copy(update={"embedding_readiness_timeout_seconds": 75})
+    service = CriticService(db, changed_settings, CriticClient(), search)
+    changed, reused = service.assess(gap.gap_id, "genuine")
+    assert not reused and changed.current and changed.assessment_id != original.assessment_id
+    assert changed.assessment_fingerprint != original.assessment_fingerprint
+    assert changed.retrieval_config.embedding_readiness_timeout_seconds == 75
+    assert changed.retrieval_config.timeout_seconds == original.retrieval_config.timeout_seconds == 20
+
+    collection = db.devils_advocate_assessments
+    stored = collection.find_one({"_id": original.assessment_id})
+    old_config = stored["retrieval_config"]
+    del old_config["embedding_readiness_timeout_seconds"]
+    old_coverage = original.retrieval.model_dump(mode="json", exclude={"searched_at", "stage_ms", "embedding_before", "embedding_after"})
+    old_fingerprint = _digest([stored["input_fingerprint"], [item.model_dump(mode="json") for item in original.evidence],
+                               old_coverage, old_config, original.feasibility_status, original.feasibility_assessment_id,
+                               original.feasibility_result_fingerprint])
+    collection.update_one({"_id": original.assessment_id}, {"$set": {"retrieval_config": old_config,
+                                                                      "assessment_fingerprint": old_fingerprint}})
+    historical = service.get(original.assessment_id, "genuine")
+    assert historical.status == "stale" and historical.failure_reason == "stale_evidence"
+    assert historical.result == original.result and historical.retrieval_config.embedding_readiness_timeout_seconds is None
 
 
 def test_current_feasibility_is_reviewed_even_with_unfavorable_assessment(setup):
@@ -490,7 +535,7 @@ def test_api_validation_listing_reevaluation_and_provenance(setup, monkeypatch):
     assert "get" in app.openapi()["paths"][f"{openapi_path}/assessments/{{assessment_id}}"]
 
 
-def test_provider_overrides_and_accounting_share_only_host_and_model(setup, monkeypatch):
+def test_provider_overrides_and_accounting_share_only_host_and_model(setup, monkeypatch, caplog):
     db, settings, search = setup
     gap = comparison_gap(db, settings)
     retrieved_study(db, search)
@@ -511,6 +556,7 @@ def test_provider_overrides_and_accounting_share_only_host_and_model(setup, monk
     model = options.llm_model_name
     monitor.observe(model, {"x-ratelimit-limit-tokens": "2000"}, {"total_tokens": 7}, 7,
                     provider=quota_provider(settings.llm_api_url))
+    monitor.observe(model, {}, {"total_tokens": 19}, 19, provider="alternative.invalid")
 
     class Transport:
         def post(self, url, *, headers, timeout, **request):
@@ -520,10 +566,486 @@ def test_provider_overrides_and_accounting_share_only_host_and_model(setup, monk
             assert payload["max_tokens"] == 3000 and "max_completion_tokens" not in payload
             assert payload["model"] == model and payload["response_format"] == {"type": "json_object"}
             raw = response_for(json.loads(payload["messages"][1]["content"]))
-            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(raw)}}],
-                                             "usage": {"total_tokens": 81}})
+            return httpx.Response(200, headers={"x-ratelimit-remaining-tokens": "300"},
+                                  json={"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(raw)}}],
+                                        "usage": {"prompt_tokens": 55, "completion_tokens": 26, "total_tokens": 81}})
 
-    assessment, _ = CriticService(db, alt, QwenClaimClient(options, Transport()), search).assess(gap.gap_id, "genuine")
+    with caplog.at_level("INFO"):
+        assessment, _ = CriticService(db, alt, QwenClaimClient(options, Transport()), search).assess(gap.gap_id, "genuine")
     assert assessment.current
-    assert monitor._state[("alternative.invalid", model)]["reported_tokens"] == 81
+    attempt = assessment.diagnostics.attempts[0]
+    assert (attempt.input_tokens, attempt.completion_tokens, attempt.total_tokens) == (55, 26, 81)
+    assert attempt.cumulative_provider_model_tokens == 100 and attempt.provider_tokens_remaining == 300
+    assert attempt.reserved_completion_tokens == 3000 and attempt.estimated_input_tokens > 0
+    assert assessment.assessment_id in caplog.text and "secret-alternative" not in caplog.text
+    assert monitor._state[("alternative.invalid", model)]["reported_tokens"] == 100
     assert monitor._state[("api.groq.com", model)]["reported_tokens"] == 7
+
+
+@pytest.mark.parametrize("search_status", ["complete", "empty", "incomplete", "failed"])
+@pytest.mark.parametrize("novelty", ["insufficient_information", "partially_investigated", "already_addressed",
+                                     "no_relevant_counterevidence"])
+def test_coverage_specific_prompt_schema_and_validator_agree(setup, search_status, novelty):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    prepared = CriticService(db, settings, CriticClient(), search)._prepare(gap.gap_id, "genuine")
+    evidence = prepared.evidence
+    pack = {"original_premises": prepared.premises, "evidence": [item.model_dump() for item in evidence]}
+    output = response_for(pack, "insufficient_evidence")
+    if novelty in contract.PRIOR_SCOPES:
+        ref = evidence[0].reference
+        output["novelty"] = assess_statement("A primary study examined this scope.", ref, status=novelty,
+                                              scope=contract.PRIOR_SCOPES[novelty])
+        output["counterevidence_refs"] = [ref]
+        if novelty == "already_addressed":
+            output.update(verdict="rejected", abstention=None,
+                          material_objections=[objection("The primary study addressed this scope.", ref, kind="already_addressed")])
+    else:
+        output["novelty"]["status"] = novelty
+    coverage = RetrievalCoverage(status=search_status, searched_at=datetime.now(timezone.utc), queries_planned=4,
+                                 queries_completed=4, queries_at_limit=0, eligible_chunks=0, contextual_only_chunks=0,
+                                 excluded_chunks=0, included_claims=int(search_status == "complete"), limitations=[])
+    instructions, fmt = evaluator.request_contract(coverage, {item.reference for item in evidence}, prepared.premises,
+                                                    prepared.premises)
+    allowed = fmt["json_schema"]["schema"]["$defs"]["NoveltyJudgment"]["properties"]["status"]["enum"]
+    assert f"Allowed novelty.status values are {', '.join(allowed)}." in instructions
+    assert set(allowed) == set(contract.novelty_choices(coverage))
+    verdicts = fmt["json_schema"]["schema"]["properties"]["verdict"]["enum"]
+    assert ("supported" in verdicts) == (search_status == "complete")
+    parsed = CriticOutput.model_validate(output)
+    if novelty in allowed:
+        contract.validate_result(parsed, evidence, prepared.premises, coverage)
+    else:
+        with pytest.raises(ScientificValidationError, match="incomplete_novelty_search"):
+            contract.validate_result(parsed, evidence, prepared.premises, coverage)
+
+
+@pytest.mark.parametrize("role,expected", [("primary_qualitative", "completed"), ("review_summary", "failed")])
+def test_incomplete_retrieval_can_reject_only_with_decisive_primary_evidence(setup, role, expected):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings, category="application")
+    retrieved_study(db, search)
+    search.failures.add(0)
+    model = CriticClient(lambda payload: response_for(payload, "rejected", role))
+    item, _ = CriticService(db, settings, model, search).assess(gap.gap_id, "genuine")
+    assert item.status == expected and item.retrieval.execution == "partial"
+    assert item.retrieval.status == "incomplete"
+    if expected == "completed":
+        assert item.result.verdict == "rejected"
+    else:
+        assert item.result is None and item.diagnostics.validation_rule == "novelty_without_primary_evidence"
+        assert item.diagnostics.output_field == "novelty.evidence_refs"
+
+
+def test_cited_absence_gets_its_own_validation_diagnostic(setup):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+
+    def invalid(payload):
+        output = response_for(payload)
+        output["novelty"] = assess_statement("Claims absence.", "R1", status="no_relevant_counterevidence", scope=None)
+        return output
+
+    result, _ = CriticService(db, settings, CriticClient(invalid), search).assess(gap.gap_id, "genuine")
+    assert result.status == "failed" and result.diagnostics.validation_rule == "invalid_novelty_citations"
+    assert result.diagnostics.output_field == "novelty.evidence_refs"
+
+
+def test_embedding_readiness_and_critic_retrieval_settings_are_independent(monkeypatch):
+    monkeypatch.delenv("EMBEDDING_READINESS_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("CRITIC_RETRIEVAL_TIMEOUT_SECONDS", raising=False)
+    defaults = Settings(_env_file=None)
+    assert (defaults.embedding_readiness_timeout_seconds, defaults.critic_retrieval_timeout_seconds) == (60, 20)
+
+    monkeypatch.setenv("EMBEDDING_READINESS_TIMEOUT_SECONDS", "75")
+    readiness_override = Settings(_env_file=None)
+    config = retrieval.retrieval_config(readiness_override)
+    assert (config.embedding_readiness_timeout_seconds, config.timeout_seconds) == (75, 20)
+
+    monkeypatch.delenv("EMBEDDING_READINESS_TIMEOUT_SECONDS")
+    monkeypatch.setenv("CRITIC_RETRIEVAL_TIMEOUT_SECONDS", "12")
+    config = retrieval.retrieval_config(Settings(_env_file=None))
+    assert (config.embedding_readiness_timeout_seconds, config.timeout_seconds) == (60, 12)
+
+
+@pytest.mark.parametrize("value", ["0", "301", "invalid"])
+def test_invalid_embedding_readiness_timeout_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("EMBEDDING_READINESS_TIMEOUT_SECONDS", value)
+    with pytest.raises(ValidationError, match="embedding_readiness_timeout_seconds"):
+        Settings(_env_file=None)
+
+
+def test_critic_lease_allows_configured_readiness_wait(setup):
+    db, settings, search = setup
+    settings = settings.model_copy(update={"embedding_readiness_timeout_seconds": 300, "critic_retrieval_timeout_seconds": 20,
+                                           "critic_timeout_seconds": 60})
+    service = CriticService(db, settings, CriticClient(), search)
+    job, owned = service.repo.reserve("lease-test", 0, {})
+    assert owned
+    assert job["lease_until"] - job["created_at"] >= timedelta(seconds=300 + 20 + 60)
+
+
+@pytest.mark.parametrize("failure", [None, "initialization", "index_validation", "encoding", "atlas_search"])
+def test_retrieval_deadlines_and_readiness_are_recorded_separately(setup, monkeypatch, failure):
+    db, settings, search = setup
+    settings = settings.model_copy(update={"embedding_readiness_timeout_seconds": 60, "critic_retrieval_timeout_seconds": 20})
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+    clock = [0]
+    search.readiness = "cold"
+
+    def ready(wait):
+        assert wait == 60
+        clock[0] += wait if failure == "initialization" else wait - 1
+        search.readiness = "loading" if failure == "initialization" else "ready"
+        if failure == "initialization":
+            raise EmbeddingUnavailable("private loader error")
+
+    def index(_db, _settings, _fields, wait):
+        assert clock[0] == 59 and wait == 20
+        if failure == "index_validation":
+            raise VectorSearchError("private database error")
+
+    existing_encode, existing_search = search.embed_texts, search.search
+
+    def encode(texts):
+        if failure == "encoding":
+            clock[0] += settings.critic_retrieval_timeout_seconds + 1
+        return existing_encode(texts)
+
+    def dispatch(*args, **kwargs):
+        hits = existing_search(*args, **kwargs)
+        if failure == "atlas_search":
+            clock[0] += 21
+        elif len(search.dispatches) == 1:
+            clock[0] += 19
+        return hits
+
+    monkeypatch.setattr(search, "ensure_ready", ready, raising=False)
+    monkeypatch.setattr(search, "embed_texts", encode)
+    monkeypatch.setattr(retrieval, "require_vector_index", index)
+    monkeypatch.setattr(search, "search", dispatch)
+    prepared = CriticService(db, settings, CriticClient(), search)._prepare(gap.gap_id, "genuine")
+    cfg = retrieval.retrieval_config(settings)
+    _, coverage = retrieval.retrieve(db, settings, cfg, "genuine", ["scope", "outcome"], prepared.evidence, search,
+                                     clock=lambda: clock[0])
+    assert coverage.failed_stage == failure
+    assert coverage.stage_ms["initialization"] == (60_000 if failure == "initialization" else 59_000)
+    if failure is None:
+        assert coverage.execution == "completed" and coverage.queries_completed == 2
+        assert coverage.stage_ms["atlas_search"] == 19_000 and "retrieval_deadline" not in coverage.limitations
+    elif failure == "atlas_search":
+        assert coverage.queries_completed == coverage.queries_attempted == 1
+        assert coverage.execution == "partial" and coverage.status == "incomplete"
+        assert "retrieval_deadline" in coverage.limitations
+    else:
+        assert coverage.status == "failed" and coverage.queries_attempted == 0
+        assert "private" not in coverage.model_dump_json()
+    if failure == "initialization":
+        assert coverage.execution == "not_started" and coverage.embedding_after == "loading"
+        assert coverage.stage_ms.keys() == {"initialization"}
+        assert coverage.limitations == ["embedding_initialization_unavailable"]
+    elif failure == "encoding":
+        assert "retrieval_deadline" in coverage.limitations
+
+
+def test_atlas_failure_at_the_retrieval_deadline_reports_the_expired_budget(setup, monkeypatch):
+    db, settings, search = setup
+    config = retrieval.retrieval_config(settings)
+    clock = [0]
+
+    def search_until_deadline(*args, **kwargs):
+        clock[0] += config.timeout_seconds
+        raise VectorSearchError("private database error")
+
+    monkeypatch.setattr(search, "search", search_until_deadline)
+    _, coverage = retrieval.retrieve(db, settings, config, "genuine", ["scope"], [], search, clock=lambda: clock[0])
+    assert coverage.failed_stage == "atlas_search" and coverage.queries_attempted == 1
+    assert coverage.queries_completed == 0 and coverage.limitations == ["retrieval_deadline", "retrieval_unavailable"]
+
+
+def test_initialization_unavailability_skips_critic_and_probe_never_reserves(setup, monkeypatch):
+    db, settings, search = setup
+    settings = settings.model_copy(update={"embedding_readiness_timeout_seconds": 75, "critic_retrieval_timeout_seconds": 20})
+    gap = comparison_gap(db, settings)
+    model = CriticClient()
+    service = CriticService(db, settings, model, search)
+
+    def loading(wait):
+        assert wait == 75
+        raise EmbeddingUnavailable("still loading")
+
+    monkeypatch.setattr(search, "ensure_ready", loading, raising=False)
+    report = service.diagnose_retrieval(gap.gap_id, "genuine")
+    assert report["retrieval"]["execution"] == "not_started"
+    assert report["retrieval_config"]["embedding_readiness_timeout_seconds"] == 75
+    assert report["retrieval_config"]["timeout_seconds"] == 20
+    assert db.devils_advocate_assessments.count_documents({}) == 0
+    client = bind_api(monkeypatch, db, settings, search, model)
+    response = client.post(f"/api/research-gaps/{gap.gap_id}/devils-advocate", json={"provenance_mode": "genuine"})
+    assert response.status_code == 503
+    result = response.json()
+    assert result["failure_reason"] == "embedding_initialization_unavailable" and result["result"] is None
+    assert result["retrieval"]["failed_stage"] == "initialization" and result["diagnostics"]["attempts"] == []
+    assert result["retrieval_config"] == report["retrieval_config"]
+    assert not model.calls and not search.dispatches
+
+
+@pytest.mark.parametrize("claim_id", ["z-result", "a-result"])
+def test_claim_relevance_outranks_hit_and_claim_order(setup, monkeypatch, claim_id):
+    db, settings, search = setup
+    settings = settings.model_copy(update={"critic_retrieval_max_claims": 2})
+    gap = comparison_gap(db, settings, category="methodological")
+    insert_trusted_study(db, "observations", "station", [("m-other", "finding", "Unrelated instrument colour."),
+        (claim_id, "finding", "Direct observation of friction during cyclic loading."),
+        ("y-repeat", "finding", "Another direct observation of friction by the same instrument.")])
+    retrieved_study(db, search, suffix="off-topic", text="Unrelated catalogue description.")
+    retrieved_study(db, search, suffix="different", text="Independent direct observation of friction.")
+    search.hits.append({"paper_id": "observations", "chunk_id": "station"})
+    def vector(text):
+        if "Unrelated" in text:
+            return [0, 1]
+        if "Another direct" in text:
+            return [1, 1]
+        return [1, 0]
+
+    monkeypatch.setattr(search, "embed_texts", lambda texts: [vector(text) for text in texts])
+    service = CriticService(db, settings, CriticClient(), search)
+    report = service.diagnose_retrieval(gap.gap_id, "genuine")
+    assert {item["paper_id"] for item in report["selected_claims"]} == {"observations", "paper-different"}
+    assert claim_id in {item["claim_id"] for item in report["selected_claims"]}
+    assert report["retrieval"]["eligible_claims_by_paper"]["observations"] == 3
+    assert report["retrieval"]["omissions"]["retrieved_claim_limit"] == 3
+    # One primary result remains the highest-ranked when an otherwise diverse source is less relevant.
+    pool = [{"paper_id": "decisive"}, {"paper_id": "decisive"}, {"paper_id": "distractor"}]
+    ranked = retrieval._rank_claims(pool, [[1, 0], [1, 0], [1, 1]], [[1, 0]], 2)
+    assert ranked == pool[:2]
+
+
+def test_context_retains_essential_qualifier_and_compact_feasibility_under_pressure(setup):
+    db, settings, search = setup
+    settings = settings.model_copy(update={"critic_max_context_bytes": 6500})
+    qualifier = "Except where sampling coverage changed, these observational comparisons apply only to the same facilities."
+    insert_trusted_study(db, "study", "chunk-study", SAMPLING_CLAIMS, context=qualifier)
+    refs = [ClaimReference(paper_id="study", claim_id=claim_id) for claim_id, _, _ in SAMPLING_CLAIMS]
+    gap = generate_limitation(GapService(db, settings, FakeClient({"candidates": [limitation_proposal()]})), refs)[0][0]
+    resource_detail = feasibility()
+    resource_detail["technical_resources"] = ["Long technical detail " + "β" * 1200]
+    saved, _ = FeasibilityService(db, settings, FakeClient(resource_detail)).assess(gap.gap_id, "genuine")
+    retrieved_study(db, search, text="Long observational report " + "β" * 3500)
+    client = CriticClient(lambda payload: response_for(payload, "insufficient_evidence"))
+    result, _ = CriticService(db, settings, client, search).assess(gap.gap_id, "genuine")
+    payload = json.loads(client.calls[0][0][1]["content"])
+    assert _payload_size(payload) <= settings.critic_max_context_bytes
+    assert any(qualifier in item["quote"] for item in payload["evidence"] if item["kind"] == "source_context")
+    assert any(isinstance(text, dict) for text in payload["original_premises"].values())
+    assert payload["feasibility"]["unknown_requirements"] == resource_detail["unknown_requirements"]
+    assert result.feasibility_assessment_id == saved.assessment_id
+    assert result.feasibility_result_fingerprint == saved.result_fingerprint
+    assert result.retrieval.omissions["retrieved_context_budget"] == 1
+    assert result.retrieval.omissions["feasibility_detail_budget"] > 0
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "unavailable", "incomplete"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_provenance_revocation_redacts_original_premises_even_without_assembled_evidence(setup, status, legacy):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings, description="Source-derived premise pending provenance review.")
+    model = CriticClient(lambda payload: response_for(payload, "insufficient_evidence"))
+    service = CriticService(db, settings, model, search)
+    original, _ = service.assess(gap.gap_id, "genuine")
+    update = {"status": status}
+    if status != "completed":
+        update.update(result=None, evidence=[])
+    updates = {"$set": update}
+    if legacy:
+        updates["$unset"] = {"original_paper_ids": ""}
+    db.devils_advocate_assessments.update_one({"_id": original.assessment_id}, updates)
+    db.papers.update_one({"paper_id": "paper-a"}, {"$set": {"provenance": "unknown"}})
+    public = service.get(original.assessment_id, "genuine")
+    assert public.status == ("stale" if status == "completed" else status)
+    assert public.original_premises == {} and public.evidence == [] and public.result is None
+    assert db.devils_advocate_assessments.find_one({"_id": original.assessment_id})["original_premises"]
+
+
+def test_legacy_provenance_fallback_requires_the_original_candidate_identity(setup):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    service = CriticService(db, settings, CriticClient(lambda payload: response_for(payload, "insufficient_evidence")), search)
+    original, _ = service.assess(gap.gap_id, "genuine")
+    db.devils_advocate_assessments.update_one({"_id": original.assessment_id}, {
+        "$unset": {"original_paper_ids": ""}, "$set": {"status": "failed", "result": None, "evidence": []},
+    })
+    new_citations = [item.model_dump(mode="python") for item in gap.evidence if item.paper_id == "paper-b"]
+    db.research_gaps.update_one({"gap_id": gap.gap_id}, {"$set": {"paper_ids": ["paper-b"], "evidence": new_citations}})
+    db.papers.update_one({"paper_id": "paper-a"}, {"$set": {"provenance": "unknown"}})
+    assert service.get(original.assessment_id, "genuine").original_premises == {}
+
+
+def test_explicit_expired_lease_recovery_and_changed_input_predecessor(setup):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+    search.failures.update(range(6))
+    client = CriticClient()
+    service = CriticService(db, settings, client, search)
+    original, _ = service.assess(gap.gap_id, "genuine")
+    collection = db.devils_advocate_assessments
+    deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
+    collection.update_one({"_id": original.assessment_id}, {"$set": {"status": "processing", "lease_until": deadline,
+                                                                      "lease_id": "expired-owner"}})
+    search.failures.clear()
+    recovered, reused = service.assess(gap.gap_id, "genuine", original.assessment_id)
+    assert not reused and recovered.current and recovered.assessment_id == original.assessment_id
+    assert "lease_id" not in collection.find_one({"_id": recovered.assessment_id})
+
+    changed_settings = settings.model_copy(update={"critic_retrieval_queries": 3})
+    changed = CriticService(db, changed_settings, client, search)
+    first, _ = changed.assess(gap.gap_id, "genuine")
+    assert first.assessment_id != recovered.assessment_id and first.reevaluated_from is None
+    successor, reused = changed.assess(gap.gap_id, "genuine", recovered.assessment_id)
+    assert not reused and successor.reevaluated_from == recovered.assessment_id
+    repeated, reused = changed.assess(gap.gap_id, "genuine", recovered.assessment_id)
+    assert repeated.assessment_id == successor.assessment_id and reused
+
+
+def test_incomplete_search_still_blocks_supported_with_an_allowed_novelty_value(setup):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+    search.failures.add(0)
+
+    def unsupported(payload):
+        output = response_for(payload)
+        output["novelty"]["status"] = "insufficient_information"
+        return output
+
+    result, _ = CriticService(db, settings, CriticClient(unsupported), search).assess(gap.gap_id, "genuine")
+    assert result.status == "failed" and result.result is None
+    assert result.diagnostics.validation_rule == "unsupported_positive_verdict"
+
+
+@pytest.mark.parametrize("mode", ["json_schema", "json_object"])
+def test_wire_roster_and_canonical_api_result_work_in_both_modes(setup, mode):
+    db, settings, search = setup
+    settings = settings.model_copy(update={"critic_response_format": mode})
+    gap = comparison_gap(db, settings, description="Our scoped comparison of calibration conditions. " * 26)
+    retrieved_study(db, search)
+    model = CriticClient()
+    result, _ = CriticService(db, settings, model, search).assess(gap.gap_id, "genuine")
+    assert result.current and result.status == "completed" and len(model.calls) == 1
+    assert result.prompt_version == "devils-advocate-v3"
+    assert result.contract_details.version == "critic-contract-v3"
+    assert result.result.premises[0].premise == gap.description and len(gap.description) > 1200
+    messages, response_format, _ = model.calls[0]
+    if mode == "json_object":
+        assert response_format == {"type": "json_object"}
+        shape = json.loads(messages[0]["content"].split("Contract:\n", 1)[1])
+        roster = shape["output"]["evidence_attribution"]
+        premise_ids = shape["output"]["premises"]
+        premise_fields = shape["types"]["PremiseJudgment"]
+    else:
+        assert response_format["type"] == "json_schema"
+        schema = response_format["json_schema"]["schema"]
+        roster = schema["properties"]["evidence_attribution"]["required"]
+        premise_ids = schema["properties"]["premises"]["required"]
+        premise_fields = schema["$defs"]["PremiseJudgment"]["properties"]
+    assert set(roster) == {item.reference for item in result.evidence if item.kind == "trusted_claim"}
+    assert set(premise_ids) == set(result.original_premises)
+    assert "premise" not in premise_fields
+
+
+@pytest.mark.parametrize("mode", ["json_schema", "json_object"])
+def test_duplicate_wire_alias_fails_as_structural_without_exposing_content(setup, mode):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+    settings = settings.model_copy(update={"critic_response_format": mode})
+
+    def duplicate(payload):
+        result = response_for(payload)
+        raw = json.dumps(result)
+        return raw.replace('"R1": "primary_experimental"', '"R1": "unclear", "R1": "primary_experimental", '
+                           '"private-alias": "unclear", "private-alias": "unclear"', 1)
+
+    model = CriticClient(duplicate)
+    result, _ = CriticService(db, settings, model, search).assess(gap.gap_id, "genuine")
+    assert result.status == "failed" and result.result is None and len(model.calls) == 1
+    assert result.failure_reason == "response_schema_rejected"
+    assert result.diagnostics.validation_rule == "duplicate_json_key"
+    assert result.diagnostics.output_field == "evidence_attribution.R1"
+    assert result.diagnostics.violation_count == 2
+    assert "private-alias" not in result.model_dump_json()
+
+
+def test_aggregated_scientific_issues_persist_and_failed_successor_preserves_historical_result(setup):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+    service = CriticService(db, settings, CriticClient(), search)
+    initial, _ = service.assess(gap.gap_id, "genuine")
+    # A v2 assessment contains the same public result but lacks v3 contract details.
+    from app.modules.devils_advocate.service import _result_fingerprint
+    collection = db.devils_advocate_assessments
+    collection.update_one({"_id": initial.assessment_id}, {"$unset": {"contract_details": ""}, "$set": {
+        "result_fingerprint": _result_fingerprint(initial.result), "prompt_version": "devils-advocate-v2",
+    }})
+
+    def invalid(payload):
+        result = response_for(payload)
+        del result["evidence_attribution"]["R1"]
+        del result["premises"]["P1"]
+        result["verdict_reason"]["evidence_refs"] = ["private-alias"]
+        return result
+
+    failed, _ = CriticService(db, settings, CriticClient(invalid), search).assess(gap.gap_id, "genuine", initial.assessment_id)
+    assert failed.status == "failed" and failed.result is None and not failed.current
+    assert failed.diagnostics.validation_rule == "source_attribution"
+    assert failed.diagnostics.output_field == "evidence_attribution"
+    assert failed.diagnostics.violation_count == 3
+    assert {entry.rule for entry in failed.diagnostics.violations} == {
+        "source_attribution", "premise_coverage", "invalid_evidence_reference"
+    }
+    assert "private-alias" not in repr(collection.find_one({"_id": failed.assessment_id}))
+    before = service.get(initial.assessment_id, "genuine")
+    assert before.result == initial.result and before.contract_details is None
+
+
+def test_equal_retrieved_quotes_from_independent_papers_keep_distinct_aliases(setup):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    text = "Calibration performance was evaluated in winter conditions."
+    paper_one, _, _ = retrieved_study(db, search, suffix="one", text=text)
+    paper_two, _, _ = retrieved_study(db, search, suffix="two", text=text)
+    result, _ = CriticService(db, settings, CriticClient(), search).assess(gap.gap_id, "genuine")
+    assert result.current
+    retrieved = [item for item in result.evidence if item.origin == "retrieved"]
+    assert {item.paper_id for item in retrieved} == {paper_one, paper_two}
+    assert len({item.reference for item in retrieved}) == 2
+
+
+def test_cold_warm_diagnostic_cli_uses_one_encoder_and_no_assessment_or_critic(setup, monkeypatch, capsys):
+    from scripts import diagnose_critic_retrieval as cli
+
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+    search.readiness = "cold"
+
+    def ready(_):
+        search.readiness = "ready"
+
+    monkeypatch.setattr(search, "ensure_ready", ready, raising=False)
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli, "get_database", lambda: db)
+    monkeypatch.setattr(cli, "close_mongo_client", lambda: None)
+    monkeypatch.setattr(cli, "get_embedding_service", lambda: search)
+    monkeypatch.setattr(QwenClaimClient, "structured_completion", lambda *args, **kwargs: pytest.fail("Unexpected LLM dispatch"))
+    assert cli.main([gap.gap_id]) == 0
+    output = capsys.readouterr().out.strip()
+    cold, end = json.JSONDecoder().raw_decode(output)
+    warm = json.loads(output[end:].strip())
+    assert [cold["retrieval"]["embedding_before"], warm["retrieval"]["embedding_before"]] == ["cold", "ready"]
+    assert cold["selected_claims"] == warm["selected_claims"]
+    assert db.devils_advocate_assessments.count_documents({}) == 0

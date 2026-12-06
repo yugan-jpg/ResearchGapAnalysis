@@ -80,6 +80,10 @@ class UsageMonitor:
         self._locks = defaultdict(threading.Lock)
         self._state = {}
 
+    def reported_total(self, provider, model):
+        """Read the cumulative total while the caller owns this provider/model slot."""
+        return self._state.get((provider, model), {}).get("reported_tokens")
+
     @contextmanager
     def _model_lock(self, key, deadline):
         with self._guard:

@@ -17,15 +17,21 @@ class CriticRepository:
     def latest(self, fingerprint):
         return self.collection.find_one({"input_fingerprint": fingerprint}, sort=[("revision", -1)])
 
+    def successor(self, fingerprint, prior_id):
+        return self.collection.find_one({"input_fingerprint": fingerprint, "reevaluated_from": prior_id},
+                                        sort=[("revision", 1)])
+
     def has_newer_completed(self, record):
         return self.collection.find_one({"input_fingerprint": record["input_fingerprint"], "status": "completed",
                                          "revision": {"$gt": record["revision"]}}, {"_id": 1}) is not None
 
     def reserve(self, fingerprint, revision, fields):
         key = "critic:" + _digest([fingerprint, revision])
+        timeout_seconds = (self.settings.embedding_readiness_timeout_seconds + self.settings.critic_timeout_seconds
+                           + 3 * self.settings.critic_retrieval_timeout_seconds)
         return acquire(self.collection, key, {**fields, "assessment_id": key, "input_fingerprint": fingerprint,
                                                "revision": revision}, self.settings, reusable_statuses=TERMINAL_STATUSES,
-                       timeout_seconds=self.settings.critic_timeout_seconds + 3 * self.settings.critic_retrieval_timeout_seconds)
+                       timeout_seconds=timeout_seconds, identity_fields=("reevaluated_from",))
 
     def finish(self, job, values):
         return finish(self.collection, job, values)

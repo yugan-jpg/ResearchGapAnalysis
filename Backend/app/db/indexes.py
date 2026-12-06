@@ -17,6 +17,7 @@ COLLECTIONS = (
     "contradictions",
     "research_gaps",
     "feasibility_assessments",
+    "devils_advocate_assessments",
     "analysis_runs",
 )
 
@@ -67,6 +68,10 @@ def initialize_database(database: Database) -> dict[str, object]:
     database.research_gaps.create_index([("provenance_mode", ASCENDING), ("primary_category", ASCENDING), ("_id", ASCENDING)], name="gap_provenance_category")
     database.research_gaps.create_index([("provenance_mode", ASCENDING), ("_id", ASCENDING)], name="gap_provenance_cursor")
     database.feasibility_assessments.create_index([("gap_id", ASCENDING), ("provenance_mode", ASCENDING), ("_id", ASCENDING)], name="feasibility_gap_provenance")
+    database.devils_advocate_assessments.create_index(
+        [("gap_id", ASCENDING), ("provenance_mode", ASCENDING), ("_id", ASCENDING)], name="critic_gap_provenance")
+    database.devils_advocate_assessments.create_index(
+        [("input_fingerprint", ASCENDING), ("revision", DESCENDING)], name="critic_input_revision", unique=True)
     database.analysis_runs.create_index([("created_at", DESCENDING)], name="analysis_created")
 
     return {

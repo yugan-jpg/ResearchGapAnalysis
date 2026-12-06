@@ -1,4 +1,4 @@
-"""In-process, per-model Groq usage accounting and conservative throttling."""
+"""In-process usage accounting and throttling by provider and model."""
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
@@ -7,8 +7,23 @@ import math
 import re
 import threading
 import time
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("uvicorn.error")
+
+
+def quota_provider(url: str) -> str:
+    """Group requests by host and port, without recording credentials or paths."""
+    try:
+        endpoint = urlsplit(url)
+        if endpoint.hostname:
+            port = endpoint.port
+            if (endpoint.scheme, port) in {("https", 443), ("http", 80)}:
+                port = None
+            return f"{endpoint.hostname}:{port}" if port else endpoint.hostname
+    except ValueError:
+        pass
+    return "unconfigured"
 
 
 def parse_duration(value: str | None) -> float | None:
@@ -57,7 +72,7 @@ def _token_headroom(state, limit, fraction, now):
 
 
 class UsageMonitor:
-    """One serialized request per model per process; never prints credentials."""
+    """One serialized request per provider and model per process."""
 
     def __init__(self, clock=time.monotonic, sleep=time.sleep):
         self.clock, self.sleep = clock, sleep
@@ -66,9 +81,9 @@ class UsageMonitor:
         self._state = {}
 
     @contextmanager
-    def _model_lock(self, model, deadline):
+    def _model_lock(self, key, deadline):
         with self._guard:
-            lock = self._locks[model]
+            lock = self._locks[key]
         if deadline is None:
             lock.acquire()
         elif not lock.acquire(timeout=max(0.0, deadline - self.clock())):
@@ -79,9 +94,10 @@ class UsageMonitor:
             lock.release()
 
     @contextmanager
-    def slot(self, model, estimated_tokens, settings, *, deadline=None):
-        with self._model_lock(model, deadline):
-            state = self._state.setdefault(model, {"events": deque(), "requests": 0, "reported_tokens": 0, "estimated_tokens": 0})
+    def slot(self, model, estimated_tokens, settings, *, deadline=None, provider="unconfigured"):
+        key = (provider, model)
+        with self._model_lock(key, deadline):
+            state = self._state.setdefault(key, {"events": deque(), "requests": 0, "reported_tokens": 0, "estimated_tokens": 0})
             is_verifier = model == settings.verifier_model_name
             limit = settings.verifier_tokens_per_minute if is_verifier else settings.llm_tokens_per_minute
             if deadline is not None and (provider_limit := state.get("token_limit")):
@@ -121,13 +137,15 @@ class UsageMonitor:
                 if deadline is not None and now + delay >= deadline:
                     raise QuotaPreflightError("Provider quota will not reset within the generation deadline.",
                                               _token_headroom(state, limit, fraction, now))
-                logger.warning("Groq model=%s throttling for %.1fs; local estimate=%s tokens", model, delay, estimated_tokens)
+                logger.warning("Provider=%s model=%s throttling for %.1fs; local estimate=%s tokens",
+                               provider, model, delay, estimated_tokens)
                 self.sleep(delay)
                 waited += delay
             yield
 
-    def observe(self, model, headers, usage, estimated_tokens) -> int | None:
-        state = self._state.setdefault(model, {"events": deque(), "requests": 0, "reported_tokens": 0, "estimated_tokens": 0})
+    def observe(self, model, headers, usage, estimated_tokens, *, provider="unconfigured") -> int | None:
+        state = self._state.setdefault((provider, model), {"events": deque(), "requests": 0,
+                                                          "reported_tokens": 0, "estimated_tokens": 0})
         actual = usage.get("total_tokens") if isinstance(usage, dict) else None
         reported = type(actual) is int and actual >= 0
         used = actual if reported else estimated_tokens
@@ -157,17 +175,17 @@ class UsageMonitor:
         if retry_after is not None:
             state["retry_after_at"] = self.clock() + retry_after
         logger.info(
-            "Groq model=%s local_requests=%d provider_reported_tokens=%d locally_estimated_tokens=%d; provider daily_requests_remaining=%s "
-            "minute_tokens_remaining=%s request_reset=%s token_reset=%s",
-            model, state["requests"], state["reported_tokens"], state["estimated_tokens"],
+            "Provider=%s model=%s local_requests=%d provider_reported_tokens=%d locally_estimated_tokens=%d "
+            "provider_requests_remaining=%s provider_tokens_remaining=%s request_reset=%s token_reset=%s",
+            provider, model, state["requests"], state["reported_tokens"], state["estimated_tokens"],
             remaining_requests, remaining_tokens, reset_requests, reset_tokens,
         )
-        for label, remaining, total in (("daily requests", remaining_requests, total_requests),
-                                        ("minute tokens", remaining_tokens, total_tokens)):
+        for label, remaining, total in (("requests", remaining_requests, total_requests),
+                                        ("tokens", remaining_tokens, total_tokens)):
             if total and remaining is not None:
                 percent = 100 * (1 - remaining / total)
                 if percent >= 80:
-                    logger.warning("Groq model=%s provider %s quota %.0f%% consumed%s", model, label, percent,
+                    logger.warning("Provider=%s model=%s %s quota %.0f%% consumed%s", provider, model, label, percent,
                                    " (90% threshold)" if percent >= 90 else " (80% threshold)")
         return remaining_tokens if remaining_tokens is not None and remaining_tokens >= 0 else None
 

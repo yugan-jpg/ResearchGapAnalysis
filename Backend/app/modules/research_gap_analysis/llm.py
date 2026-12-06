@@ -56,9 +56,15 @@ def generation_parameters(settings):
 
 
 def structured(client: QwenClaimClient, settings, model, name, instructions, payload, validate, sleep=time.sleep,
-               *, generation=False, comparison_generation=False, assessment_timeout_seconds=None, clock=time.monotonic):
-    messages = structured_messages(instructions, payload)
+               *, generation=False, comparison_generation=False, assessment_timeout_seconds=None, clock=time.monotonic,
+               json_mode=False, completion_options=None, assessment_name="feasibility assessment"):
     response_format = strict_response_format(model, name)
+    provider_format = response_format
+    if json_mode:
+        instructions += "\nReturn one JSON object conforming to this schema:\n" + json.dumps(
+            response_format["json_schema"]["schema"], separators=(",", ":"))
+        provider_format = {"type": "json_object"}
+    messages = structured_messages(instructions, payload)
     options = {}
     deadline = None
     validation_failures = 0
@@ -68,7 +74,7 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
     if targeted_feedback:
         validation_retries = min(validation_retries, 1)
     attempts = validation_retries + 1
-    deadline_message = "The feasibility assessment deadline elapsed." if assessment else "The gap generation deadline elapsed."
+    deadline_message = f"The {assessment_name} deadline elapsed." if assessment else "The gap generation deadline elapsed."
     if generation:
         attempts = settings.llm_max_retries + 1
         timeout = settings.gap_generation_timeout_seconds
@@ -80,7 +86,7 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
     elif assessment:
         attempts = min(settings.llm_max_retries + 1, 3)
         deadline = clock() + assessment_timeout_seconds
-        options = {"deadline": deadline}
+        options = {"deadline": deadline, **(completion_options or {})}
     for attempt in range(attempts):
         if deadline is not None and clock() >= deadline:
             raise LLMTimeoutError(deadline_message)
@@ -88,7 +94,7 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
         detail = ""
         guidance = ""
         try:
-            raw = client.structured_completion(messages, response_format, **options)
+            raw = client.structured_completion(messages, provider_format, **options)
         except (LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError) as error:
             if targeted_feedback:
                 logger.warning("Structured provider failure task=%s type=%s attempt=%d/%d",

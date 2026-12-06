@@ -18,7 +18,7 @@ from app.main import app
 from app.modules.claim_extraction.errors import (ClaimResponseValidationError, LLMProviderError, LLMRateLimitError,
     LLMTimeoutError, LLMTransientProviderError)
 from app.modules.claim_extraction.llm_client import QwenClaimClient, _post_with_timeout, request_token_estimate, strict_response_format
-from app.modules.claim_extraction.usage import UsageMonitor, parse_retry_after
+from app.modules.claim_extraction.usage import UsageMonitor, parse_retry_after, quota_provider
 from app.modules.contradiction_detection.context import build_context, context_hash, CONTEXT_VERSION
 from app.modules.contradiction_detection.repository import ComparisonRepository, _digest
 from app.modules.embeddings.errors import EmbeddingModelError
@@ -905,7 +905,7 @@ def test_completion_budget_applies_only_to_gap_generation(setup, provider_settin
     input_tokens = math.ceil(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) / 3)
     assert request_token_estimate(payload, settings.groq_estimated_output_tokens) == input_tokens + (cap or 1024)
     assert all("max_completion_tokens" not in request for request, _ in transport.requests[1:])
-    assert monitor._state[settings.llm_model_name]["reported_tokens"] == 60
+    assert monitor._state[(quota_provider(settings.llm_api_url), settings.llm_model_name)]["reported_tokens"] == 60
 
 
 @pytest.mark.parametrize("pathway", ["comparison", "limitation"])
@@ -943,8 +943,9 @@ def test_gap_task_settings_reach_both_pathways_without_changing_other_tasks(setu
     for request in (assessment_request, extraction):
         assert request["model"] == settings.llm_model_name
         assert "reasoning_effort" not in request and "max_completion_tokens" not in request
-    assert monitor._state[settings.verifier_model_name]["reported_tokens"] == 20
-    assert monitor._state[settings.llm_model_name]["reported_tokens"] == 40
+    provider = quota_provider(settings.llm_api_url)
+    assert monitor._state[(provider, settings.verifier_model_name)]["reported_tokens"] == 20
+    assert monitor._state[(provider, settings.llm_model_name)]["reported_tokens"] == 40
 
 
 @pytest.mark.parametrize("setting,value", [
@@ -967,7 +968,8 @@ def test_learned_provider_quota_blocks_an_oversize_request(setup, provider_setti
     db, _, cid = setup
     settings, monitor = provider_settings
     settings = settings.model_copy(update={"gap_generation_max_completion_tokens": 4096})
-    monitor.observe(settings.llm_model_name, {"x-ratelimit-limit-tokens": "4000"}, {"total_tokens": 5}, 5)
+    monitor.observe(settings.llm_model_name, {"x-ratelimit-limit-tokens": "4000"}, {"total_tokens": 5}, 5,
+                    provider=quota_provider(settings.llm_api_url))
     transport = RecordedTransport()
     with pytest.raises(LLMRateLimitError, match="safe per-minute token budget"):
         GapService(db, settings, QwenClaimClient(settings, transport)).generate([cid], "genuine")

@@ -73,6 +73,25 @@ class Settings(BaseSettings):
     gap_generation_timeout_seconds: int = Field(default=180, ge=1, le=600)
     gap_dedup_related_threshold: float = Field(default=0.72, ge=0, le=1)
     gap_dedup_potential_threshold: float = Field(default=0.88, ge=0, le=1)
+    critic_api_url: str | None = None
+    critic_api_key: SecretStr | None = Field(default=None, repr=False)
+    critic_api_auth_header: str | None = None
+    critic_api_auth_prefix: str | None = None
+    critic_model_name: str = Field(default="qwen/qwen3.8-27b", min_length=1, max_length=128)
+    critic_response_format: Literal["json_object", "json_schema"] = "json_object"
+    critic_completion_token_field: Literal["max_completion_tokens", "max_tokens"] = "max_completion_tokens"
+    critic_max_completion_tokens: int = Field(default=4096, ge=512, le=16384)
+    critic_timeout_seconds: int = Field(default=60, ge=1, le=180)
+    critic_max_retries: int = Field(default=0, ge=0, le=2)
+    critic_tokens_per_minute: int | None = Field(default=None, ge=0)
+    critic_requests_per_minute: int | None = Field(default=None, ge=0)
+    critic_max_throttle_wait_seconds: int = Field(default=10, ge=1, le=120)
+    critic_max_context_bytes: int = Field(default=16000, ge=4000, le=50000)
+    critic_retrieval_queries: int = Field(default=4, ge=2, le=6)
+    critic_retrieval_top_k: int = Field(default=8, ge=1, le=20)
+    critic_retrieval_max_claims: int = Field(default=8, ge=1, le=16)
+    critic_retrieval_claims_per_paper: int = Field(default=12, ge=1, le=30)
+    critic_retrieval_timeout_seconds: int = Field(default=20, ge=1, le=90)
 
     @model_validator(mode="after")
     def gap_dedup_threshold_order(self):

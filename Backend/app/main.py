@@ -10,6 +10,7 @@ from app.api.routes.embeddings import router as embeddings_router
 from app.api.routes.papers import router as papers_router
 from app.api.routes.search import router as search_router
 from app.api.routes.research_gaps import router as research_gaps_router
+from app.api.routes.devils_advocate import router as devils_advocate_router
 from app.core.config import get_settings
 from app.db.indexes import initialize_database
 from app.db.mongodb import close_mongo_client, get_database
@@ -43,6 +44,7 @@ app.include_router(search_router, prefix=settings.api_prefix)
 app.include_router(claims_router, prefix=settings.api_prefix)
 app.include_router(comparisons_router, prefix=settings.api_prefix)
 app.include_router(research_gaps_router, prefix=settings.api_prefix)
+app.include_router(devils_advocate_router, prefix=settings.api_prefix)
 
 
 @app.get("/", tags=["system"], include_in_schema=False)

@@ -47,43 +47,194 @@ python scripts/migrate_paper_provenance.py --paper-id "<paper-id>" --expected-fi
 
 For synthetic fixtures, set `evidence_mode` to `synthetic` in both `/api/comparisons/similar` and `/api/comparisons/detect`; both papers must be synthetic. Ordinary comparison listings include historical records, with changed context marked stale. Future downstream consumers should use `trusted_claims` and `ComparisonRepository.eligible_comparisons` rather than interpreting raw listings as trusted evidence. Verified relationships do not automatically constitute research gaps.
 
-## API endpoints
+## API Endpoints
 
-| Method | Endpoint |
-|---|---|
-| GET | `/api/health` |
-| POST | `/api/papers/upload` |
-| GET | `/api/papers` |
-| GET | `/api/papers/{paper_id}` |
-| POST | `/api/embeddings/backfill` |
-| POST | `/api/search/semantic` |
-| POST | `/api/claims/extract/{paper_id}` |
-| POST | `/api/claims/verify/{paper_id}` |
-| GET | `/api/claims/chunks/{paper_id}` |
-| GET | `/api/claims/{paper_id}` |
-| POST | `/api/comparisons/similar` |
-| POST | `/api/comparisons/detect` |
-| GET | `/api/comparisons` |
-| POST | `/api/comparisons/{comparison_id}/reevaluate` |
-| POST | `/api/research-gaps/generate` |
-| GET | `/api/research-gaps` |
-| GET | `/api/research-gaps/{gap_id}` |
-| GET | `/api/research-gaps/{gap_id}/deduplication` |
-| POST | `/api/research-gaps/{gap_id}/assess` |
-| GET | `/api/research-gaps/{gap_id}/assessments` |
+### Phase 1 — Backend Foundation
 
-Gap generation defaults to the comparison pathway with `comparison_ids`. For `discovery_pathway: "limitation"`, supply one to six independently verified `claim_refs` (each with `paper_id` and `claim_id`) from the same provenance mode, including a limitation, uncertainty, or future-research anchor. A source passage can qualify a question, but only a trusted claim can anchor it. Either pathway may return zero candidates. Feasibility assessment uses the same endpoint for both.
+Establishes the backend infrastructure, database connectivity, and API health monitoring.
 
-The provisional gap-generation settings in `.env.example` use `GAP_GENERATION_MODEL_NAME=openai/gpt-oss-120b`, `GAP_GENERATION_REASONING_EFFORT=medium`, and `GAP_GENERATION_MAX_COMPLETION_TOKENS=4096` for both pathways. Omit the model override to use `LLM_MODEL_NAME`. Omit the reasoning or completion setting to use the provider default. Allow quota for input plus output, including verification requests that share the same model. `GAP_MAX_CANDIDATES` defaults to three and `GAP_GENERATION_TIMEOUT_SECONDS` defaults to 180. Use `provenance_mode: "synthetic"` for isolated testing. Candidates and feasibility estimates require scientific review. Use only current evidence.
+**Backend & MongoDB Health Check**
 
-Gap generation includes verified context within the evidence budget. The response `outcome` distinguishes fresh results from reused results, including valid empty results. After a prompt version or model payload change, submit the same request for a fresh run. Earlier runs remain available for audit. Check `X-Evidence-Outcome` on evidence conflicts and `X-Validation-Outcome` on rejected model responses.
+`GET /api/health`
 
-Current feasibility assessments disclose unverified requirements and return preliminary verdicts. Candidate deduplication is an on-demand check of current records in the same provenance mode. Set `scope` to `same_run`, `other_runs`, or `all`, and pass `next_after` as `after` for the next page. The local encoder and question scope checks classify exact wording, potential paraphrases, related questions, and distinct questions. Potential matches require scientific review. The check preserves candidates and assessments and uses no LLM or Atlas vector index. Optional thresholds are `GAP_DEDUP_RELATED_THRESHOLD=0.72` and `GAP_DEDUP_POTENTIAL_THRESHOLD=0.88`. The initializer can add the ordinary `gap_provenance_cursor` index to speed up pagination. Existing records require no migration or embedding backfill.
+Checks backend availability and database connectivity.
 
-## Testing
+---
 
-```powershell
-python -m pytest -q
-```
+### Phase 2 — PDF Processing
 
-Live Atlas and Groq tests are opt-in. Model assessments and mismatch signals require scientific review.
+Processes uploaded research papers, extracts text, and organizes content into page-linked chunks.
+
+**Upload Research Paper**
+
+`POST /api/papers/upload`
+
+Uploads a PDF and performs text extraction and chunking.
+
+**List Research Papers**
+
+`GET /api/papers`
+
+Retrieves stored research papers.
+
+**Research Paper Details**
+
+`GET /api/papers/{paper_id}`
+
+Retrieves metadata and processing information for a specific paper.
+
+---
+
+### Phase 3 — Embeddings & Semantic Search
+
+Converts research text into vector embeddings and enables semantic retrieval using MongoDB Atlas Vector Search.
+
+**Generate Embeddings**
+
+`POST /api/embeddings/backfill`
+
+Generates embeddings for pending research paper chunks.
+
+**Semantic Search**
+
+`POST /api/search/semantic`
+
+Retrieves relevant research passages based on semantic similarity to a query.
+
+---
+
+### Phase 4 — Claim Extraction & Verification
+
+Extracts scientific claims from research papers and independently verifies them against their source evidence.
+
+**Extract Scientific Claims**
+
+`POST /api/claims/extract/{paper_id}`
+
+Extracts structured scientific claims from eligible paper chunks.
+
+**Verify Scientific Claims**
+
+`POST /api/claims/verify/{paper_id}`
+
+Verifies extracted claims against their original source evidence.
+
+**Chunk Processing Status**
+
+`GET /api/claims/chunks/{paper_id}`
+
+Retrieves paper chunks and their claim extraction statuses.
+
+**Retrieve Scientific Claims**
+
+`GET /api/claims/{paper_id}`
+
+Retrieves extracted claims, source references, and verification information.
+
+---
+
+### Phase 5 — Structural Similarity
+
+Identifies potentially comparable scientific claims across research papers using semantic and structural similarity.
+
+**Discover Similar Claims**
+
+`POST /api/comparisons/similar`
+
+Discovers potentially comparable claims between selected research papers.
+
+---
+
+### Phase 6 — Contradiction Detection
+
+Evaluates scientific relationships between comparable claims and identifies potential contradictions, methodological differences, and contextual mismatches.
+
+**Evaluate Scientific Relationships**
+
+`POST /api/comparisons/detect`
+
+Evaluates comparable claims to determine their scientific relationship.
+
+**Retrieve Comparisons**
+
+`GET /api/comparisons`
+
+Retrieves recorded scientific comparisons and evaluation results.
+
+**Reevaluate Comparison**
+
+`POST /api/comparisons/{comparison_id}/reevaluate`
+
+Reassesses an existing comparison using current evidence.
+
+---
+
+### Phase 7 — Research Gap Generation & Feasibility Checker
+
+Generates potential research gap candidates from verified comparisons or documented scientific limitations and evaluates their preliminary feasibility.
+
+**Generate Research Gaps**
+
+`POST /api/research-gaps/generate`
+
+Generates evidence-linked research gap candidates through comparison-driven or limitation-driven discovery.
+
+**List Research Gaps**
+
+`GET /api/research-gaps`
+
+Retrieves generated research gap candidates.
+
+**Research Gap Details**
+
+`GET /api/research-gaps/{gap_id}`
+
+Retrieves a specific candidate, its scientific justification, and supporting evidence.
+
+**Semantic Deduplication**
+
+`GET /api/research-gaps/{gap_id}/deduplication`
+
+Identifies potentially duplicate, paraphrased, or related research questions without modifying existing candidates.
+
+**Feasibility Assessment**
+
+`POST /api/research-gaps/{gap_id}/assess`
+
+Evaluates methodological, technical, ethical, and practical feasibility.
+
+**Retrieve Feasibility Assessments**
+
+`GET /api/research-gaps/{gap_id}/assessments`
+
+Retrieves recorded preliminary feasibility assessments for a candidate.
+
+---
+
+### Phase 8 — Devil's Advocate
+
+Critically evaluates research gap candidates by retrieving potential counterevidence, challenging scientific assumptions, and identifying weaknesses or previously investigated questions.
+
+**Perform Adversarial Evaluation**
+
+`POST /api/research-gaps/{gap_id}/devils-advocate`
+
+Evaluates a candidate's scientific premises, supporting evidence, counterevidence, and available feasibility context.
+
+**Retrieve Adversarial Assessments**
+
+`GET /api/research-gaps/{gap_id}/devils-advocate/assessments`
+
+Retrieves the adversarial evaluation history of a research gap candidate.
+
+**Adversarial Assessment Details**
+
+`GET /api/research-gaps/{gap_id}/devils-advocate/assessments/{assessment_id}`
+
+Retrieves an individual assessment, including its verdict, scientific objections, evidence references, and revision recommendations.
+
+---
+
+**API Documentation:** [Swagger UI](http://127.0.0.1:8000/docs)
+
+All generated research gaps, feasibility assessments, and adversarial conclusions remain subject to scientific review.

@@ -82,7 +82,7 @@ export default function App() {
   const sections = analysis?.sections || analysis || {};
   return <div className="app-shell">
     <a className="skip-link" href="#main">Skip to main content</a>
-    <header className="topbar"><div className="brand"><span className="brand-mark" aria-hidden="true">R+</span><div><strong>Research+</strong><small>Explore opportunities</small></div></div><span className="api-indicator">API: {API_CONFIG.baseUrl}</span></header>
+    <header className="topbar"><div className="brand"><span className="brand-mark" aria-hidden="true">R+</span><div><strong>Research+</strong><small>Explore opportunities</small></div></div></header>
     <main id="main" className="workspace">
       <section className="hero"><h1>Find the questions the literature has not answered.</h1><p>Upload a focused paper set, then trace research gaps back to the claims and passages that support them.</p></section>
       <Alert message={alert} onDismiss={() => setAlert(null)} />

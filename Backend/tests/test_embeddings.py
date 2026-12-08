@@ -10,6 +10,7 @@ from app.modules.embeddings.backfill import EmbeddingBackfillService
 from app.modules.embeddings.errors import EmbeddingDeadline, EmbeddingDimensionError, EmbeddingModelError, EmbeddingUnavailable
 from app.modules.embeddings.repository import EmbeddingRepository
 from app.modules.embeddings.service import LocalEmbeddingService
+from app.modules.pdf_processing.text import ligature_edits
 from app.schemas.embeddings import BackfillRequest, SemanticSearchRequest
 
 
@@ -148,6 +149,18 @@ def test_backfill_respects_paper_filter() -> None:
 
     assert result.embedded_chunks == 2
     assert database.paper_chunks.find_one({"chunk_id": "chunk-3"}).get("embedding") is None
+
+
+def test_backfill_uses_ligature_edits_without_rewriting_evidence_or_legacy_text():
+    database = _database_with_chunks()
+    source = "The ﬁtting eﬀect was −2."
+    database.paper_chunks.update_one({"chunk_id": "chunk-1"},
+                                     {"$set": {"text": source, "retrieval_edits": ligature_edits(source)}})
+    encoder = FakeModel()
+    result = EmbeddingBackfillService(EmbeddingRepository(database), _embedder(encoder)).backfill("paper-1", 10)
+    assert result.embedded_chunks == 2
+    assert encoder.calls == [["The fitting effect was −2.", "External validation remains limited."]]
+    assert database.paper_chunks.find_one({"chunk_id": "chunk-1"})["text"] == source
 
 
 def test_vector_search_builds_atlas_pipeline_and_returns_scores() -> None:

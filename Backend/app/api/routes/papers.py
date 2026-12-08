@@ -17,6 +17,7 @@ from app.modules.pdf_processing.errors import (
     PdfProcessingError,
     ScannedPdfError,
     StorageError,
+    UnusablePdfTextError,
     UploadValidationError,
 )
 from app.modules.pdf_processing.extraction import extract_pdf
@@ -47,20 +48,13 @@ async def upload_paper(file: UploadFile | None = File(default=None)) -> PaperUpl
         chunker = PageAwareChunker(settings.pdf_chunk_size, settings.pdf_chunk_overlap)
         chunks = await run_in_threadpool(chunker.chunk_pages, extraction.pages)
         stored = await run_in_threadpool(PaperRepository(get_database()).create_paper, saved_upload, extraction, chunks)
-        return PaperUploadResponse(
-            paper_id=stored["paper_id"],
-            filename=stored["original_filename"],
-            total_pages=stored["total_pages"],
-            pages_with_text=stored["pages_with_text"],
-            total_chunks=stored["total_chunks"],
-            status=stored["status"],
-            extraction_warnings=stored.get("extraction_warnings", []),
-        )
+        return PaperUploadResponse(filename=stored["original_filename"], **stored)
     except FileTooLargeError as error:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(error)) from error
     except UploadValidationError as error:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
-    except (InvalidPdfError, EmptyPdfError, PasswordProtectedPdfError, ScannedPdfError, ChunkingError) as error:
+    except (InvalidPdfError, EmptyPdfError, PasswordProtectedPdfError, ScannedPdfError, UnusablePdfTextError,
+            ChunkingError) as error:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
     except DuplicatePaperError as error:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"message": str(error), "paper_id": error.paper_id}) from error

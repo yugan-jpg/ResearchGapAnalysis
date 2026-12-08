@@ -26,6 +26,10 @@ class ScannedPdfError(PdfProcessingError):
     """The PDF has no extractable text and requires OCR, which is deferred."""
 
 
+class UnusablePdfTextError(PdfProcessingError):
+    """Text was extracted, but no region is suitable for automated processing."""
+
+
 class ChunkingError(PdfProcessingError):
     """Chunking configuration or input text is invalid."""
 

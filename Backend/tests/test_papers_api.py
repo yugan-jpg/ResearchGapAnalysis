@@ -27,11 +27,18 @@ def test_upload_duplicate_and_metadata_lookup(monkeypatch, pdf_factory, bytes_io
     result = asyncio.run(papers_route.upload_paper(_upload_file(bytes_io, "study.pdf", content)))
     assert result.status == "processed"
     assert result.provenance == "unknown"
+    assert result.layout_extraction_version == "layout-v2"
+    assert result.extraction_engine == "pymupdf_text_dict"
+    assert result.extraction_quality.usable_pages == 1
     assert database.papers.find_one({"paper_id": result.paper_id})["provenance"] == "unknown"
+    chunk = database.paper_chunks.find_one({"paper_id": result.paper_id})
+    assert chunk["text"] == "Research abstract and methods."
+    assert chunk["page_text_start"] == 0 and chunk["source_spans"][0]["end"] == len(chunk["text"])
 
     metadata = papers_route.get_paper(result.paper_id)
     assert metadata.original_filename == "study.pdf"
     assert metadata.filename == "study.pdf"
+    assert metadata.extraction_quality == result.extraction_quality
 
     with pytest.raises(HTTPException) as error:
         asyncio.run(papers_route.upload_paper(_upload_file(bytes_io, "study.pdf", content)))
@@ -59,6 +66,8 @@ def test_lists_papers_with_frontend_filename(monkeypatch) -> None:
     assert result.total == 1
     assert result.papers[0].paper_id == stored["paper_id"]
     assert result.papers[0].filename == "paper.pdf"
+    assert result.papers[0].layout_extraction_version is None
+    assert result.papers[0].extraction_quality is None
 
 
 def test_rejects_oversized_stream(bytes_io) -> None:

@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from app.modules.embeddings.repository import EmbeddingRepository
 from app.modules.embeddings.service import LocalEmbeddingService
+from app.modules.pdf_processing.text import retrieval_text
 
 
 @dataclass(frozen=True)
@@ -31,7 +32,8 @@ class EmbeddingBackfillService:
         if not candidates:
             return BackfillResult(0, 0, 0, self.embedder.model_name, self.embedder.dimensions)
 
-        vectors = self.embedder.embed_texts([candidate.text for candidate in candidates])
+        vectors = self.embedder.embed_texts([retrieval_text(candidate.text, candidate.retrieval_edits)
+                                             for candidate in candidates])
         embedded_chunks = self.repository.store_embeddings(
             candidates=candidates,
             vectors=vectors,

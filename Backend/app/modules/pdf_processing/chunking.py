@@ -1,8 +1,11 @@
+from bisect import bisect_right
 from dataclasses import dataclass
+from itertools import groupby
 import re
 
 from app.modules.pdf_processing.errors import ChunkingError
-from app.modules.pdf_processing.extraction import ExtractedPage
+from app.modules.pdf_processing.extraction import ExtractedPage, SourceSpan
+from app.modules.pdf_processing.text import ligature_edits
 
 
 @dataclass(frozen=True)
@@ -10,6 +13,21 @@ class TextChunk:
     chunk_index: int
     page_number: int
     text: str
+    page_text_start: int | None = None
+    source_spans: tuple[SourceSpan, ...] = ()
+
+    def storage_fields(self) -> dict:
+        fields = {"chunk_index": self.chunk_index, "page_number": self.page_number, "text": self.text}
+        if self.page_text_start is not None:
+            fields["page_text_start"] = self.page_text_start
+            fields["source_spans"] = [
+                {"start": span.start, "end": span.end, "bbox": [round(value, 2) for value in span.bbox],
+                 "kind": span.kind, **({"issues": list(span.issues)} if span.issues else {})}
+                for span in self.source_spans
+            ]
+            if edits := ligature_edits(self.text):
+                fields["retrieval_edits"] = edits
+        return fields
 
 
 class PageAwareChunker:
@@ -25,37 +43,56 @@ class PageAwareChunker:
 
     def chunk_pages(self, pages: list[ExtractedPage]) -> list[TextChunk]:
         chunks: list[TextChunk] = []
-        next_index = 0
         for page in pages:
-            for text in self._split_page(page.text):
-                chunks.append(TextChunk(chunk_index=next_index, page_number=page.page_number, text=text))
-                next_index += 1
+            if not page.spans:
+                text = page.text.strip()
+                for start, end in self._split_text(text):
+                    chunks.append(TextChunk(len(chunks), page.page_number, text[start:end]))
+                continue
+            for eligible, source_spans in groupby(page.spans, key=lambda span: span.eligible):
+                if eligible:
+                    chunks.extend(self._chunk_region(page, len(chunks), list(source_spans)))
         if not chunks:
             raise ChunkingError("No text was available for chunking.")
         return chunks
 
-    def _split_page(self, text: str) -> list[str]:
-        text = text.strip()
-        if not text:
-            return []
-        result: list[str] = []
+    def _chunk_region(self, page, first_index, source_spans):
+        offset = source_spans[0].start
+        text = page.text[offset:source_spans[-1].end]
+        ends = [span.end for span in source_spans]
+        for index, (start, end) in enumerate(self._split_text(text, align_overlap=True)):
+            begin_on_page, end_on_page = offset + start, offset + end
+            overlaps = []
+            for neighbor in range(bisect_right(ends, begin_on_page), len(source_spans)):
+                span = source_spans[neighbor]
+                if span.start >= end_on_page:
+                    break
+                overlaps.append(SourceSpan(max(span.start, begin_on_page) - begin_on_page,
+                                           min(span.end, end_on_page) - begin_on_page,
+                                           span.bbox, span.kind, span.issues))
+            yield TextChunk(first_index + index, page.page_number, text[start:end], begin_on_page, tuple(overlaps))
+
+    def _split_text(self, text, *, align_overlap=False):
         start = 0
         length = len(text)
         while start < length:
             end = min(start + self.chunk_size, length)
             if end < length:
-                end = self._preferred_break(text, start, end)
-            chunk = text[start:end].strip()
-            if chunk:
-                result.append(chunk)
+                end = self._preferred_break(text, start, end, allow_line_break=align_overlap)
+            window = text[start:end]
+            if window.strip():
+                yield start + len(window) - len(window.lstrip()), start + len(window.rstrip())
             if end >= length:
                 break
             start = max(end - self.overlap, start + 1)
+            if align_overlap and not text[start - 1].isspace() and not text[start].isspace():
+                next_break = re.search(r"\s", text[start:end])
+                if next_break:
+                    start += next_break.start()
             while start < length and text[start].isspace():
                 start += 1
-        return result
 
-    def _preferred_break(self, text: str, start: int, end: int) -> int:
+    def _preferred_break(self, text: str, start: int, end: int, *, allow_line_break: bool) -> int:
         """Prefer paragraph then sentence boundaries in the latter half of a window."""
         lower_bound = start + (self.chunk_size // 2)
         window = text[lower_bound:end]
@@ -66,4 +103,8 @@ class PageAwareChunker:
         if sentence_matches:
             return lower_bound + sentence_matches[-1].end()
         space = window.rfind(" ")
+        if allow_line_break:
+            line_break = window.rfind("\n")
+            if line_break > 0 and window[line_break - 1] not in "-‐‑\u00ad−":
+                space = max(space, line_break)
         return lower_bound + space + 1 if space >= 0 else end

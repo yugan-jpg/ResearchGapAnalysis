@@ -9,6 +9,7 @@ from pymongo.database import Database
 from pymongo.errors import OperationFailure, PyMongoError
 
 from app.modules.embeddings.errors import EmbeddingStorageError, VectorSearchError
+from app.modules.pdf_processing.text import RetrievalEdit
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -18,6 +19,7 @@ class EmbeddingCandidate:
     chunk_id: str
     paper_id: str
     text: str
+    retrieval_edits: list[RetrievalEdit] | None = None
 
 
 class EmbeddingRepository:
@@ -40,7 +42,7 @@ class EmbeddingRepository:
         try:
             documents = self.database.paper_chunks.find(
                 self._candidate_filter(model_name, dimensions, paper_id, force),
-                {"_id": 0, "chunk_id": 1, "paper_id": 1, "text": 1},
+                {"_id": 0, "chunk_id": 1, "paper_id": 1, "text": 1, "retrieval_edits": 1},
             ).sort([("paper_id", ASCENDING), ("chunk_index", ASCENDING)]).limit(limit)
             return [EmbeddingCandidate(**document) for document in documents]
         except (PyMongoError, TypeError) as error:

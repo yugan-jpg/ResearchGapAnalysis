@@ -35,18 +35,16 @@ class PaperRepository:
             "status": "processing",
             "created_at": created_at,
             "metadata": extraction.metadata,
-            "extraction_warnings": extraction.warnings,
             "provenance": "unknown",
+            **extraction.storage_metadata(),
         }
         chunk_documents = [
             {
                 "chunk_id": str(uuid4()),
                 "paper_id": paper_id,
-                "chunk_index": chunk.chunk_index,
-                "page_number": chunk.page_number,
-                "text": chunk.text,
                 "embedding_status": "pending",
                 "created_at": created_at,
+                **chunk.storage_fields(),
             }
             for chunk in chunks
         ]
@@ -71,7 +69,10 @@ class PaperRepository:
         return self.database.papers.find_one({"paper_id": paper_id}, {"_id": 0})
 
     def list_papers(self, skip: int, limit: int) -> tuple[list[dict[str, Any]], int]:
-        projection = {"_id": 0, "paper_id": 1, "original_filename": 1, "file_size": 1, "content_sha256": 1, "total_pages": 1, "pages_with_text": 1, "total_chunks": 1, "status": 1, "created_at": 1, "metadata": 1, "extraction_warnings": 1, "provenance": 1}
+        projection = {"_id": 0, **dict.fromkeys(("paper_id", "original_filename", "file_size", "content_sha256",
+                      "source_content_sha256", "version_of_paper_id", "total_pages", "pages_with_text", "total_chunks",
+                      "status", "created_at", "metadata", "extraction_warnings", "provenance", "layout_extraction_version",
+                      "extraction_engine", "extraction_engine_version", "extraction_quality"), 1)}
         papers = list(self.database.papers.find({}, projection).sort("created_at", -1).skip(skip).limit(limit))
         return papers, self.database.papers.count_documents({})
 

@@ -4,6 +4,7 @@ import time
 import random
 import logging
 import math
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.modules.claim_extraction.errors import (
+    ClaimExtractionError,
     ClaimResponseValidationError,
     ComparisonResponseError,
     LLMConfigurationError,
@@ -19,11 +21,40 @@ from app.modules.claim_extraction.errors import (
     LLMRateLimitError,
     LLMTimeoutError,
     LLMTransientProviderError,
+    ProviderFailure,
+    ProviderFailureCategory,
+    SAFE_PROVIDER_ERROR_CODES,
 )
 from app.schemas.claims import LLMClaimPayload
 from app.modules.claim_extraction.usage import QuotaPreflightError, parse_retry_after, quota_provider, usage_monitor
 
 logger = logging.getLogger("uvicorn.error")
+
+_QUOTA_PREFLIGHT_MESSAGES = frozenset({
+    "Estimated request exceeds the safe per-minute token budget.",
+    "Provider quota reset exceeds configured maximum throttle wait.",
+    "Provider quota will not reset within the generation deadline.",
+})
+
+
+@dataclass
+class _ProviderAttempts:
+    count: int = 0
+    upstream_status: int | None = None
+    provider_error_code: str | None = None
+
+    def record_response(self, status: int, body: Any) -> None:
+        self.upstream_status = status if type(status) is int and 100 <= status <= 599 else None
+        error = body.get("error") if isinstance(body, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        if self.upstream_status is not None and self.upstream_status >= 400 and isinstance(code, str) and code in SAFE_PROVIDER_ERROR_CODES:
+            self.provider_error_code = code
+
+    def failure(self, error: ClaimExtractionError, category: ProviderFailureCategory) -> ClaimExtractionError:
+        error.provider_failure = ProviderFailure(category, self.count, self.upstream_status, self.provider_error_code)
+        # Transport branches pass fixed messages or one of the allowlisted quota messages.
+        error.public_detail = str(error)
+        return error
 
 
 def strict_response_format(model, name):
@@ -145,6 +176,8 @@ class QwenClaimClient:
 
     def extract_claims(self, paper_id: str, chunk_id: str, page_number: int, chunk_text: str) -> LLMClaimPayload:
         self._validate_configuration()
+        response_format = ({"type": "json_object"} if self.settings.claim_extraction_response_format == "json_object"
+                           else strict_response_format(LLMClaimPayload, "scientific_claims"))
         payload = {
             "model": self.settings.llm_model_name,
             "temperature": 0,
@@ -177,26 +210,39 @@ class QwenClaimClient:
                     ),
                 },
             ],
-            "response_format": strict_response_format(LLMClaimPayload, "scientific_claims"),
+            "response_format": response_format,
         }
-        for attempt in range(self.settings.llm_max_retries + 1):
+        attempts = _ProviderAttempts()
+        attempt_budget = self.settings.llm_max_retries + 1
+        for correcting in (False, True):
             try:
-                response_body = self._request(payload)
+                response_body = self._request(payload, attempts=attempts, claim_extraction=True,
+                                              retry_transport=not correcting)
                 choices = response_body.get("choices")
                 if (isinstance(choices, list) and choices and isinstance(choices[0], dict)
                         and choices[0].get("finish_reason") == "length"):
                     raise ClaimResponseValidationError("The claim extraction response was truncated.", "truncated_response")
                 return self._parse_claims(response_body)
-            except ClaimResponseValidationError:
-                if attempt >= self.settings.llm_max_retries:
+            except ClaimResponseValidationError as error:
+                if error.provider_failure is None:
+                    attempts.failure(error, "response_validation")
+                if correcting or attempts.count >= attempt_budget:
                     raise
-                payload["messages"] = payload["messages"][:2] + [{
-                    "role": "user",
-                    "content": "Previous output was invalid or incomplete. Return complete JSON with all required fields and valid categories.",
-                }]
-                self._sleep(min(2 ** attempt, 8))
+                payload = {
+                    **payload,
+                    "response_format": {"type": "json_object"} if error.reason == "provider_json_validate_failed" else response_format,
+                    "messages": [*payload["messages"], {
+                        "role": "user",
+                        "content": "Previous output was invalid or incomplete. Return complete JSON with all required fields and valid categories.",
+                    }],
+                }
+                logger.info("Claim extraction correction chunk_id=%s reason=%s response_format=%s attempts=%d",
+                            chunk_id, error.reason, payload["response_format"]["type"], attempts.count)
+                self._sleep(1)
 
-    def _request(self, payload: dict[str, Any], *, deadline: float | None = None, on_attempt=None) -> dict[str, Any]:
+    def _request(self, payload: dict[str, Any], *, deadline: float | None = None, on_attempt=None,
+                 attempts: _ProviderAttempts | None = None, claim_extraction: bool = False,
+                 retry_transport: bool = True) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
         key = self.settings.llm_api_key.get_secret_value()
         auth_value = f"{self.settings.llm_api_auth_prefix.strip()} {key}".strip()
@@ -205,9 +251,13 @@ class QwenClaimClient:
         provider = quota_provider(self.settings.llm_api_url)
         estimate = request_token_estimate(payload, self.settings.groq_estimated_output_tokens)
         reserved_completion = payload.get("max_completion_tokens", payload.get("max_tokens", self.settings.groq_estimated_output_tokens))
-        retries = self.settings.llm_max_retries if deadline is None else 0
+        retries = self.settings.llm_max_retries if deadline is None and retry_transport else 0
+        if attempts is None:
+            attempts = _ProviderAttempts()
 
         for attempt in range(retries + 1):
+            attempts.upstream_status = None
+            attempts.provider_error_code = None
             try:
                 with usage_monitor.slot(model, estimate, self.settings, deadline=deadline, provider=provider):
                     timeout = self.settings.llm_timeout_seconds
@@ -216,6 +266,7 @@ class QwenClaimClient:
                         if timeout <= 0:
                             raise TimeoutError("Structured request deadline elapsed.")
                     try:
+                        attempts.count += 1
                         if self._http_client is not None:
                             response = self._http_client.post(self.settings.llm_api_url, headers=headers,
                                                               json=payload, timeout=timeout)
@@ -234,6 +285,7 @@ class QwenClaimClient:
                         body = response.json()
                     except ValueError:
                         body = None
+                    attempts.record_response(response.status_code, body)
                     usage = body.get("usage") if isinstance(body, dict) else None
                     provider_headroom = usage_monitor.observe(model, response.headers, usage, estimate, provider=provider)
                     if on_attempt is not None:
@@ -243,21 +295,28 @@ class QwenClaimClient:
                         raise TimeoutError("Structured request deadline elapsed.")
             except QuotaPreflightError as error:
                 _log_rate_limit(provider, model, "local_preflight", estimate, reserved_completion, error.headroom)
-                raise LLMRateLimitError(str(error), origin="local_preflight", headroom=error.headroom) from error
+                message = str(error)
+                if message not in _QUOTA_PREFLIGHT_MESSAGES:
+                    message = "The local provider quota check blocked the request."
+                raise attempts.failure(LLMRateLimitError(message, origin="local_preflight", headroom=error.headroom),
+                                       "local_quota_preflight") from error
             except ValueError as error:
-                raise LLMRateLimitError(str(error)) from error
+                raise attempts.failure(LLMRateLimitError("The local provider request could not be prepared or processed."),
+                                       "local_request_error") from error
             except (httpx.TimeoutException, TimeoutError) as error:
                 if attempt < retries:
                     logger.warning("Groq model=%s timed out; retry %d of %d", model, attempt + 1, retries)
                     self._sleep(2**attempt + random.uniform(0, 0.5))
                     continue
-                raise LLMTimeoutError("The claim extraction provider timed out. Please try again.") from error
+                raise attempts.failure(LLMTimeoutError("The claim extraction provider timed out. Please try again."),
+                                       "provider_timeout") from error
             except httpx.HTTPError as error:
                 if attempt < retries:
                     logger.warning("Groq model=%s transport unavailable; retry %d of %d", model, attempt + 1, retries)
                     self._sleep(2**attempt + random.uniform(0, 0.5))
                     continue
-                raise LLMTransientProviderError("The model provider could not be reached.") from error
+                raise attempts.failure(LLMTransientProviderError("The model provider could not be reached."),
+                                       "transport_error") from error
 
             if response.status_code == 429:
                 retry_after = parse_retry_after(response.headers.get("retry-after"))
@@ -266,32 +325,40 @@ class QwenClaimClient:
                     logger.warning("Groq model=%s rate limited; retry %d of %d", model, attempt + 1, retries)
                     delay = retry_after if retry_after is not None else 2**attempt
                     if delay > self.settings.groq_max_throttle_wait_seconds:
-                        raise LLMRateLimitError("The provider requested a retry later. Please try again later.",
-                                                origin="provider_429", retry_after=retry_after, headroom=provider_headroom)
+                        raise attempts.failure(LLMRateLimitError(
+                            "The provider requested a retry later. Please try again later.", origin="provider_429",
+                            retry_after=retry_after, headroom=provider_headroom), "provider_rate_limit")
                     self._sleep(max(0, delay) + random.uniform(0, 0.5))
                     continue
-                raise LLMRateLimitError("The model provider is rate limiting requests. Please try again later.",
-                                        retryable=True, retry_after=retry_after, origin="provider_429", headroom=provider_headroom)
+                raise attempts.failure(LLMRateLimitError(
+                    "The model provider is rate limiting requests. Please try again later.", retryable=True,
+                    retry_after=retry_after, origin="provider_429", headroom=provider_headroom), "provider_rate_limit")
             if response.status_code >= 500:
                 if attempt < retries:
                     logger.warning("Groq model=%s provider unavailable; retry %d of %d", model, attempt + 1, retries)
                     self._sleep(2**attempt + random.uniform(0, 0.5))
                     continue
-                raise LLMTransientProviderError("The model provider is unavailable. Please try again later.")
+                raise attempts.failure(LLMTransientProviderError("The model provider is unavailable. Please try again later."),
+                                       "provider_server_error")
             if response.status_code in (401, 403):
-                raise LLMAuthenticationError("The provider rejected authentication or model access.")
-            if response.status_code == 400 and deadline is not None and isinstance(body, dict):
-                error = body.get("error")
-                if isinstance(error, dict) and error.get("code") == "json_validate_failed":
-                    raise ClaimResponseValidationError("The provider could not produce schema-valid output.",
-                                                       "provider_json_validate_failed")
+                raise attempts.failure(LLMAuthenticationError("The provider rejected authentication or model access."),
+                                       "provider_authentication")
             if response.status_code >= 400:
-                raise LLMProviderError("The claim extraction provider rejected the request. Check its endpoint, model, and credentials.")
+                schema_failure = response.status_code == 400 and attempts.provider_error_code == "json_validate_failed"
+                if schema_failure and (deadline is not None or claim_extraction):
+                    raise attempts.failure(ClaimResponseValidationError("The provider could not produce schema-valid output.",
+                                                                        "provider_json_validate_failed"),
+                                           "provider_schema_validation")
+                raise attempts.failure(LLMProviderError(
+                    "The claim extraction provider rejected the request. Check its endpoint, model, and credentials."),
+                    "provider_schema_validation" if schema_failure else "provider_request_rejected")
             if not isinstance(body, dict):
-                raise ClaimResponseValidationError("The claim extraction provider returned invalid JSON.")
+                raise attempts.failure(ClaimResponseValidationError("The claim extraction provider returned invalid JSON."),
+                                       "response_validation")
             return body
 
-        raise LLMProviderError("The claim extraction provider could not complete the request.")
+        raise attempts.failure(LLMProviderError("The claim extraction provider could not complete the request."),
+                               "provider_request_rejected")
 
     def _parse_claims(self, response_body: dict[str, Any]) -> LLMClaimPayload:
         content: Any = response_body
@@ -322,6 +389,6 @@ class QwenClaimClient:
     def _validate_configuration(self, model_name: str | None = None) -> None:
         if (not self.settings.llm_api_url or not (model_name or self.settings.llm_model_name)
                 or not self.settings.llm_api_key.get_secret_value()):
-            raise LLMConfigurationError(
+            raise _ProviderAttempts().failure(LLMConfigurationError(
                 "Claim extraction is not configured. Set LLM_API_URL, LLM_MODEL_NAME, and LLM_API_KEY before extracting claims."
-            )
+            ), "configuration")

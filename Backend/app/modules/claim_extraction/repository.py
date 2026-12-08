@@ -357,29 +357,40 @@ class ClaimRepository:
         except PyMongoError as error:
             raise ClaimStorageError("The database could not update claim verification metadata.") from error
 
-    def mark_chunk_complete(self, chunk_id: str, model_name: str, rejected_claims: int) -> None:
+    def mark_chunk_complete(self, chunk_id: str, model_name: str, rejected_claims: int, *,
+                            rejection_counts: Mapping[str, int] | None = None) -> None:
+        fields: dict[str, Any] = {
+            "claim_extraction_status": "completed",
+            "claim_extraction_model": model_name,
+            "claim_extracted_at": datetime.now(timezone.utc),
+            "claim_extraction_rejected_count": rejected_claims,
+        }
+        unset = {"claim_extraction_failure_reason": "", "claim_extraction_failure_diagnostics": ""}
+        if rejection_counts is not None:
+            fields["claim_extraction_rejection_counts"] = dict(rejection_counts)
+        else:
+            unset["claim_extraction_rejection_counts"] = ""
         try:
             self.database.paper_chunks.update_one(
                 {"chunk_id": chunk_id},
-                {
-                    "$set": {
-                        "claim_extraction_status": "completed",
-                        "claim_extraction_model": model_name,
-                        "claim_extracted_at": datetime.now(timezone.utc),
-                        "claim_extraction_rejected_count": rejected_claims,
-                    },
-                    "$unset": {"claim_extraction_failure_reason": ""},
-                },
+                {"$set": fields, "$unset": unset},
             )
         except PyMongoError as error:
             raise ClaimStorageError("The database could not update claim extraction status.") from error
 
-    def mark_chunk_failed(self, chunk_id: str, reason: str) -> None:
+    def mark_chunk_failed(self, chunk_id: str, reason: str, *,
+                          diagnostics: Mapping[str, str | int | None] | None = None) -> None:
+        fields: dict[str, Any] = {"claim_extraction_status": "failed", "claim_extraction_failure_reason": reason,
+                                  "claim_extraction_attempted_at": datetime.now(timezone.utc)}
+        update = {"$set": fields}
+        if diagnostics is not None:
+            fields["claim_extraction_failure_diagnostics"] = dict(diagnostics)
+        else:
+            update["$unset"] = {"claim_extraction_failure_diagnostics": ""}
         try:
             self.database.paper_chunks.update_one(
                 {"chunk_id": chunk_id, "claim_extraction_status": {"$ne": "completed"}},
-                {"$set": {"claim_extraction_status": "failed", "claim_extraction_failure_reason": reason,
-                          "claim_extraction_attempted_at": datetime.now(timezone.utc)}},
+                update,
             )
         except PyMongoError as error:
             raise ClaimStorageError("The database could not record claim extraction failure.") from error

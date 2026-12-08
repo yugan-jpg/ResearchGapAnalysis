@@ -1,8 +1,37 @@
+from dataclasses import dataclass
 from typing import Literal
+
+
+ProviderFailureCategory = Literal[
+    "configuration", "local_quota_preflight", "local_request_error", "provider_timeout", "transport_error",
+    "provider_rate_limit", "provider_server_error", "provider_authentication", "provider_schema_validation",
+    "provider_request_rejected", "response_validation",
+]
+
+SAFE_PROVIDER_ERROR_CODES = frozenset({
+    "json_validate_failed", "invalid_api_key", "invalid_request_error", "context_length_exceeded",
+    "request_too_large", "unsupported_response_format", "model_not_found", "model_decommissioned",
+    "model_terms_required", "model_permission_blocked_org", "model_permission_blocked_project",
+    "rate_limit_exceeded", "insufficient_quota", "service_unavailable", "internal_server_error", "server_error",
+})
+
+
+@dataclass(frozen=True)
+class ProviderFailure:
+    """Sanitized metadata for the terminal outcome of one provider operation."""
+
+    failure_category: ProviderFailureCategory
+    attempt_count: int
+    upstream_status: int | None = None
+    provider_error_code: str | None = None
 
 
 class ClaimExtractionError(Exception):
     """Base error for scientific claim extraction."""
+
+    provider_failure: ProviderFailure | None = None
+    chunk_failure: dict[str, str | int | None] | None = None
+    public_detail: str | None = None
 
 
 class LLMConfigurationError(ClaimExtractionError):

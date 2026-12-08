@@ -1,3 +1,4 @@
+import logging
 import re
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
@@ -18,6 +19,11 @@ from app.modules.claim_extraction.resolution import resolve_paper
 from app.modules.claim_extraction.quality import inequality_tokens, is_factually_rejected, measurement_tokens, source_total_warning
 from app.modules.claim_extraction.verifier_errors import GroqVerificationError
 from app.schemas.claims import ClaimResponse, ExtractedClaim, LLMClaimPayload, VerificationVerdict
+
+
+logger = logging.getLogger("uvicorn.error").getChild("claim_extraction")
+_EXTRACTION_VALIDATION_REASONS = frozenset({"malformed_response", "malformed_json", "missing_fields", "invalid_response",
+                                            "truncated_response", "provider_json_validate_failed"})
 
 
 class ClaimLLM(Protocol):
@@ -54,7 +60,8 @@ class ClaimExtractionResult:
     verification_review: int = 0
     verification_rejected: int = 0
     verification_unavailable: int = 0
-    failed_chunks: list[dict[str, str]] = field(default_factory=list)
+    failed_chunks: list[dict[str, str | int | None]] = field(default_factory=list)
+    chunk_rejections: list[dict[str, str | int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -87,8 +94,7 @@ class ClaimExtractionService:
                 retry_failed: bool = False, chunk_ids: list[str] | None = None) -> ClaimExtractionResult:
         self.repository.ensure_paper(paper_id)
         chunks = self.repository.get_chunks(paper_id, self.model_name, force, max_chunks, retry_failed, chunk_ids)
-        rejected_claims = 0
-        primary_rejections: dict[str, int] = {}
+        primary_rejections: dict[str, dict[str, int]] = {}
         prepared: list[PreparedClaim] = []
         generated_claims = 0
         failed_chunks = []
@@ -108,24 +114,40 @@ class ClaimExtractionService:
                     (LLMTimeoutError, "provider_timeout"), (LLMAuthenticationError, "authentication_failed"),
                     (LLMConfigurationError, "missing_configuration"), (LLMProviderError, "provider_unavailable"),
                 ) if isinstance(error, cls)), "extraction_failed")
-                if isinstance(error, ClaimResponseValidationError):
+                if isinstance(error, ClaimResponseValidationError) and error.reason in _EXTRACTION_VALIDATION_REASONS:
                     reason = error.reason
-                self.repository.mark_chunk_failed(chunk.chunk_id, reason)
-                failed_chunks.append({"chunk_id": chunk.chunk_id, "reason": reason})
-                if not isinstance(error, ClaimResponseValidationError):
+                provider_failure = error.provider_failure
+                diagnostics = {
+                    "upstream_status": provider_failure.upstream_status,
+                    "provider_error_code": provider_failure.provider_error_code,
+                    "failure_category": provider_failure.failure_category,
+                    "attempt_count": provider_failure.attempt_count,
+                } if provider_failure is not None else {}
+                failed_chunks.append({"chunk_id": chunk.chunk_id, "reason": reason, **diagnostics})
+                logger.warning(
+                    "Claim extraction failed chunk_id=%s reason=%s upstream_status=%s provider_error_code=%s "
+                    "failure_category=%s attempt_count=%s",
+                    chunk.chunk_id, reason, diagnostics.get("upstream_status"), diagnostics.get("provider_error_code"),
+                    diagnostics.get("failure_category"), diagnostics.get("attempt_count"),
+                )
+                self.repository.mark_chunk_failed(chunk.chunk_id, reason, diagnostics=diagnostics or None)
+                if not isinstance(error, ClaimResponseValidationError) or reason == "provider_json_validate_failed":
                     break
                 continue
             completed_chunks.append(chunk)
             generated_claims += len(response.claims)
-            primary_rejections[chunk.chunk_id] = 0
+            counts = {"evidence_mismatch": 0, "incomplete_claim": 0}
+            primary_rejections[chunk.chunk_id] = counts
             for claim in response.claims:
-                if not self._has_exact_evidence(claim.supporting_evidence, chunk.text) or not self._is_likely_complete(claim.claim_text):
-                    rejected_claims += 1
-                    primary_rejections[chunk.chunk_id] += 1
-                    continue
-                prepared.append(self._prepare_claim(chunk, claim))
+                if not self._has_exact_evidence(claim.supporting_evidence, chunk.text):
+                    counts["evidence_mismatch"] += 1
+                elif not self._is_likely_complete(claim.claim_text):
+                    counts["incomplete_claim"] += 1
+                else:
+                    prepared.append(self._prepare_claim(chunk, claim))
 
         if not completed_chunks and last_error is not None:
+            last_error.chunk_failure = failed_chunks[-1]
             raise last_error
         chunks = completed_chunks
         # Include conservative candidates from the same extraction run as well
@@ -156,7 +178,12 @@ class ClaimExtractionService:
             accepted_claims += inserted
             duplicate_claims += duplicates
             stored_claims.extend(chunk_claims)
-            self.repository.mark_chunk_complete(chunk.chunk_id, self.model_name, primary_rejections[chunk.chunk_id])
+            counts = primary_rejections[chunk.chunk_id]
+            rejected_count = sum(counts.values())
+            self.repository.mark_chunk_complete(chunk.chunk_id, self.model_name, rejected_count, rejection_counts=counts)
+            if rejected_count:
+                logger.info("Claim extraction rejections chunk_id=%s evidence_mismatch=%d incomplete_claim=%d",
+                            chunk.chunk_id, counts["evidence_mismatch"], counts["incomplete_claim"])
 
         if stored_claims:
             resolve_paper(self.repository.database, paper_id, apply=True,
@@ -164,7 +191,8 @@ class ClaimExtractionService:
             stored_claims = [ClaimResponse(**record) for claim in stored_claims
                              if (record := self.repository.get_claim_for_duplicate(claim.claim_id))]
 
-        rejected_claims += sum(
+        extraction_rejections = sum(sum(counts.values()) for counts in primary_rejections.values())
+        rejected_claims = extraction_rejections + sum(
             1 for item in prepared if outcomes[item.claim_id].verdict is VerificationVerdict.REJECTED
         )
         return ClaimExtractionResult(
@@ -177,7 +205,7 @@ class ClaimExtractionService:
             claims=stored_claims,
             generated_claims=generated_claims,
             stored_claims=accepted_claims,
-            extraction_rejections=sum(primary_rejections.values()),
+            extraction_rejections=extraction_rejections,
             exact_duplicates_skipped=duplicate_claims,
             semantic_duplicates_flagged=sum(c.duplicate_type == "semantic" for c in stored_claims),
             partial_overlaps_flagged=sum(c.duplicate_type in {"partial_overlap", "containment"} for c in stored_claims),
@@ -186,6 +214,7 @@ class ClaimExtractionService:
             verification_rejected=sum(c.verification_status == "rejected" for c in stored_claims),
             verification_unavailable=sum(c.verification_status == "unavailable" for c in stored_claims),
             failed_chunks=failed_chunks,
+            chunk_rejections=[{"chunk_id": chunk_id, **counts} for chunk_id, counts in primary_rejections.items()],
         )
 
     def verify_existing(self, paper_id: str, limit: int, force: bool = False) -> ClaimVerificationResult:

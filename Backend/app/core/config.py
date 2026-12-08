@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = Field(default=60, ge=1, le=300)
     llm_max_retries: int = Field(default=2, ge=0, le=5)
     claim_extraction_max_claims: int = Field(default=8, ge=1, le=20)
+    claim_extraction_response_format: Literal["json_schema", "json_object"] = "json_schema"
     verifier_model_name: str = Field(default="")
     verifier_enabled: bool = Field(default=False)
     verifier_timeout_seconds: int = Field(default=60, ge=1, le=300)

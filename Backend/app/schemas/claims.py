@@ -1,7 +1,9 @@
 from datetime import datetime
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.modules.claim_extraction.errors import ProviderFailureCategory, SAFE_PROVIDER_ERROR_CODES
 
 
 class ClaimCategory(str, Enum):
@@ -20,12 +22,16 @@ class VerificationVerdict(str, Enum):
 
 
 class ExtractedClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     claim_text: str = Field(min_length=3, max_length=4_000)
     category: ClaimCategory
     supporting_evidence: str = Field(min_length=3, max_length=6_000)
 
 
 class LLMClaimPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     claims: list[ExtractedClaim] = Field(max_length=20)
 
 
@@ -72,6 +78,37 @@ class ClaimResponse(BaseModel):
     source_references: list[dict] = Field(default_factory=list)
 
 
+class ClaimProviderFailureDetails(BaseModel):
+    upstream_status: int | None = Field(default=None, ge=100, le=599)
+    provider_error_code: str | None = None
+    failure_category: ProviderFailureCategory | None = None
+    attempt_count: int | None = Field(default=None, ge=0)
+
+    @field_validator("provider_error_code", mode="before")
+    @classmethod
+    def allowlisted_provider_error_code(cls, value):
+        return value if isinstance(value, str) and value in SAFE_PROVIDER_ERROR_CODES else None
+
+
+class ClaimExtractionFailure(ClaimProviderFailureDetails):
+    chunk_id: str
+    reason: str
+
+
+class ClaimExtractionErrorResponse(BaseModel):
+    detail: str
+    diagnostics: ClaimExtractionFailure | None = None
+
+
+class ClaimRejectionCounts(BaseModel):
+    evidence_mismatch: int = Field(ge=0)
+    incomplete_claim: int = Field(ge=0)
+
+
+class ClaimChunkRejections(ClaimRejectionCounts):
+    chunk_id: str
+
+
 class ClaimExtractionResponse(BaseModel):
     paper_id: str
     processed_chunks: int
@@ -83,6 +120,7 @@ class ClaimExtractionResponse(BaseModel):
     generated_claims: int = 0
     stored_claims: int = 0
     extraction_rejections: int = 0
+    chunk_rejections: list[ClaimChunkRejections] = Field(default_factory=list)
     exact_duplicates_skipped: int = 0
     semantic_duplicates_flagged: int = 0
     partial_overlaps_flagged: int = 0
@@ -90,7 +128,7 @@ class ClaimExtractionResponse(BaseModel):
     verification_review: int = 0
     verification_rejected: int = 0
     verification_unavailable: int = 0
-    failed_chunks: list[dict[str, str]] = Field(default_factory=list)
+    failed_chunks: list[ClaimExtractionFailure] = Field(default_factory=list)
 
 
 class ClaimListResponse(BaseModel):

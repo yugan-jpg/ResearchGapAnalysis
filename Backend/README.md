@@ -63,7 +63,7 @@ Checks backend availability and database connectivity.
 
 ### Phase 2 — PDF Processing
 
-Processes uploaded research papers, extracts text, and organizes content into page-linked chunks.
+Processes uploaded research papers into page-linked chunks. `layout-v2` records parser and engine versions, extraction quality, and source coordinates. Initial live validation produced 55 chunks from 16 usable pages and yielded source-grounded claims. [Extraction design, quality checks, and legacy recovery](pdf-ingestion.md)
 
 **Upload Research Paper**
 
@@ -112,6 +112,27 @@ Extracts scientific claims from research papers and independently verifies them 
 `POST /api/claims/extract/{paper_id}`
 
 Extracts structured scientific claims from eligible paper chunks.
+
+#### Structured output and controlled validation
+
+Use these settings in your local `.env` for current claim extraction. The application and environment template still default to strict `json_schema` and two retries. Groq documents strict schema support for the configured `qwen/qwen3.8-27b`. [Groq supported models](https://console.groq.com/docs/structured-outputs#supported-models)
+
+```dotenv
+CLAIM_EXTRACTION_RESPONSE_FORMAT=json_object
+LLM_MAX_RETRIES=1
+```
+
+In controlled live validation, automatic JSON-object correction recovered from a strict schema failure. A separate same-input comparison with retries disabled returned an upstream 400 in strict mode and seven independently accepted claims in JSON-object mode. These runs support the local preference. Extraction recall and comparative reliability across domains remain open.
+
+An upstream 400 `json_validate_failed` permits one corrective dispatch in JSON-object mode when budget remains. Locally malformed output permits one correction in the selected mode. Transport retries and correction share `LLM_MAX_RETRIES + 1` total attempts per chunk. Both modes apply the same local schema, exact-quotation and completeness checks, and independent verification. Verifier acceptance records automated source support. Scientific truth and primary-evidence eligibility require separate review.
+
+For a same-input format comparison, set `LLM_MAX_RETRIES=0` in both runs. Restart after changing formats. Hold the model, exact chunk text, prompt, and verifier settings constant. Use one explicit `chunk_ids` entry with `max_chunks: 1`. Use `retry_failed: true` for a failed chunk or `force: true` for a completed one in the validation environment. Compare grounded candidates and rejection counts before interpreting stored totals, which can reflect duplicates.
+
+#### Extraction diagnostics
+
+On failure, inspect `diagnostics` or the `failed_chunks` entries in a partial HTTP 200 response. They report the chunk ID, failure category, terminal upstream HTTP status, allowlisted provider error code, and cumulative attempt count. API HTTP 502 can carry upstream HTTP 400 `json_validate_failed`. Terminal warnings record the same sanitized fields.
+
+`chunk_rejections` separates `evidence_mismatch` and `incomplete_claim`. A candidate that fails both counts once as an evidence mismatch. Verification counts are separate. `GET /api/claims/chunks/{paper_id}` returns saved diagnostics and rejection counts where available. A failed forced retry preserves the previous completed chunk state.
 
 **Verify Scientific Claims**
 
@@ -268,7 +289,7 @@ To deliberately run a successor of an existing assessment, send the same POST wi
 
 The successor is tied to the requested predecessor and the current inputs. Repeating that pair reuses its existing revision, including recorded failures. For the same inputs, explicitly selecting an expired processing assessment reclaims that assessment ID and lease. If the inputs changed, the request creates or reuses a successor linked to the prior ID. A live lease can return HTTP 409. Use `X-Assessment-ID` and `X-Assessment-Reused` to confirm whether the request used a new evaluation.
 
-Read `GET /api/research-gaps/{gap_id}/devils-advocate/assessments/{assessment_id}?provenance_mode=genuine` for the recorded outcome. Confirm `prompt_version: devils-advocate-v3` and, for a completed assessment, `contract_details.version: critic-contract-v3`. Capture HTTP status, `result.verdict` when present, `retrieval.status`, evidence aliases and exact citations, `feasibility_status`, and `diagnostics`. `diagnostics.attempts` distinguishes provider-reported input, completion, and total tokens from estimated input, reserved completion, and the running provider/model total. For failures, record `failed_stage`, `validation_rule`, `output_field`, `violations`, `violation_count`, `violations_truncated`, `rate_limit_origin`, and `token_headroom` when available. The default is one provider dispatch, with zero retries. If this dispatch fails, review the aggregate diagnostics offline before undertaking any further validation. An incomplete search permits uncertainty or findings grounded in direct trusted primary evidence. An unfavorable verdict can be a successful scientific critique. [Scientific contract matrix](critic-contract.md)
+Read `GET /api/research-gaps/{gap_id}/devils-advocate/assessments/{assessment_id}?provenance_mode=genuine` for the recorded outcome. Confirm `prompt_version: devils-advocate-v3` and, for a completed assessment, `contract_details.version: critic-contract-v3`. Capture HTTP status, `result.verdict` when present, `retrieval.status`, evidence aliases and exact citations, `feasibility_status`, and `diagnostics`. `diagnostics.attempts` distinguishes provider-reported input, completion, and total tokens from estimated input, reserved completion, and the running provider/model total. For failures, record `failed_stage`, `validation_rule`, `output_field`, `violations`, `violation_count`, `violations_truncated`, `rate_limit_origin`, and `token_headroom` when available. The default is one provider dispatch, with zero retries. If this dispatch fails, review the aggregate diagnostics offline before undertaking any further validation. An incomplete search permits uncertainty or findings grounded in direct trusted primary evidence. An unfavorable verdict can be a successful scientific critique.
 
 **Stage 3 — Distinct decisive evidence.** Use a different current genuine candidate whose trusted sources directly support or refute a material premise. Check that the cited quotation, page, source role, population, and method actually match the conclusion. Verify that evidence-based revision or rejection follows from the cited study even if retrieval coverage is incomplete. Document misses and abstentions along with defensible findings. A successful HTTP response demonstrates operation. Genuine comparison-driven discovery still requires a defensible candidate grounded in a verified comparison.
 

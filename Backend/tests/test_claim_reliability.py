@@ -1,10 +1,19 @@
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 import logging
+import time
+
+import httpx
 import mongomock
 import pytest
 
 from app.core.config import Settings
+from app.modules.claim_extraction.errors import (
+    ClaimExtractionError, ClaimResponseValidationError, LLMAuthenticationError, LLMConfigurationError,
+    LLMProviderError, LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError,
+)
+from app.modules.claim_extraction.llm_client import QwenClaimClient, request_token_estimate
 from app.modules.claim_extraction.quality import inequality_tokens, measurement_tokens
 from app.modules.claim_extraction.repository import ClaimRepository, ClaimChunk
 from app.modules.claim_extraction.service import ClaimExtractionService
@@ -202,7 +211,6 @@ def test_verifier_retries_only_malformed_response_then_succeeds():
 
 
 def test_http_retry_after_and_usage_never_logs_key(monkeypatch, caplog):
-    from app.modules.claim_extraction.llm_client import QwenClaimClient
     class Response:
         def __init__(self, code):
             self.status_code = code
@@ -229,3 +237,198 @@ def test_http_retry_after_and_usage_never_logs_key(monkeypatch, caplog):
     assert sleeps == [2]
     assert "rate limited" in caplog.text
     assert "sensitive-test-key" not in caplog.text
+
+
+_PRIVATE_PROVIDER_MESSAGE = "private provider message"
+_PRIVATE_PROVIDER_CODE = "private-passage-disguised-as-code"
+_PRIVATE_SOURCE = "private chapter with unsubmitted findings"
+_PRIVATE_KEY = "very-private-api-key"
+
+
+def _provider_error(status, code=None):
+    return httpx.Response(status, json={"error": {
+        "code": code,
+        "message": _PRIVATE_PROVIDER_MESSAGE,
+        "failed_generation": _PRIVATE_SOURCE,
+        "reflected_header": f"Bearer {_PRIVATE_KEY}",
+    }})
+
+
+@pytest.fixture
+def claim_provider(monkeypatch, caplog):
+    monitor = UsageMonitor()
+    monkeypatch.setattr("app.modules.claim_extraction.llm_client.usage_monitor", monitor)
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+
+    @contextmanager
+    def serve(replies, **overrides):
+        attempts = []
+        replies = iter(replies)
+
+        def respond(request):
+            attempts.append(request)
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        options = {"llm_api_key": _PRIVATE_KEY, "llm_model_name": "test-model", "verifier_model_name": "",
+                   "llm_api_url": "https://provider.example/chat/completions", "llm_max_retries": 2,
+                   "llm_tokens_per_minute": 0, "llm_requests_per_minute": 0}
+        settings = Settings(_env_file=None, **(options | overrides))
+        with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+            yield QwenClaimClient(settings, http_client=http_client, sleep=lambda _: None), attempts, monitor
+
+    return serve
+
+
+@pytest.fixture
+def extract_with_provider_failure(claim_provider, caplog):
+    def extract(replies, **overrides):
+        with claim_provider(replies, **overrides) as (client, attempts, _):
+            with pytest.raises(ClaimExtractionError) as raised:
+                client.extract_claims("paper-1", "chunk-1", 1, _PRIVATE_SOURCE)
+
+        return raised.value, len(attempts), caplog.text
+
+    return extract
+
+
+def _assert_provider_failure(result, error_type, *, status, code, category, attempts):
+    error, dispatched, logs = result
+    diagnostics = error.provider_failure
+    assert type(error) is error_type
+    assert diagnostics.upstream_status == status
+    assert diagnostics.provider_error_code == code
+    assert diagnostics.failure_category == category
+    assert diagnostics.attempt_count == dispatched == attempts
+    surfaced = f"{error!r} {diagnostics!r} {logs}"
+    for private in (_PRIVATE_PROVIDER_MESSAGE, _PRIVATE_PROVIDER_CODE, _PRIVATE_SOURCE, _PRIVATE_KEY):
+        assert private not in surfaced
+
+
+@pytest.mark.parametrize("received_code,safe_code,category", [
+    ("model_decommissioned", "model_decommissioned", "provider_request_rejected"),
+    (_PRIVATE_PROVIDER_CODE, None, "provider_request_rejected"),
+    ({"code": _PRIVATE_PROVIDER_CODE}, None, "provider_request_rejected"),
+])
+def test_provider_request_rejection_preserves_safe_code_and_does_not_retry(
+    extract_with_provider_failure, received_code, safe_code, category,
+):
+    result = extract_with_provider_failure([_provider_error(400, received_code)])
+    _assert_provider_failure(result, LLMProviderError, status=400, code=safe_code, category=category, attempts=1)
+
+
+@pytest.mark.parametrize("status,code,category,error_type,attempts", [
+    (403, "model_permission_blocked_org", "provider_authentication", LLMAuthenticationError, 1),
+    (429, "rate_limit_exceeded", "provider_rate_limit", LLMRateLimitError, 3),
+    (503, "service_unavailable", "provider_server_error", LLMTransientProviderError, 3),
+])
+def test_http_failures_report_actual_dispatches(
+    extract_with_provider_failure, status, code, category, error_type, attempts,
+):
+    result = extract_with_provider_failure([_provider_error(status, code) for _ in range(attempts)])
+    _assert_provider_failure(result, error_type, status=status, code=code, category=category, attempts=attempts)
+
+
+def test_provider_retry_after_beyond_configured_wait_stops_without_dispatching_again(extract_with_provider_failure):
+    response = _provider_error(429, "rate_limit_exceeded")
+    response.headers["Retry-After"] = "30"
+    result = extract_with_provider_failure([response], groq_max_throttle_wait_seconds=5)
+    _assert_provider_failure(result, LLMRateLimitError, status=429, code="rate_limit_exceeded",
+                             category="provider_rate_limit", attempts=1)
+    assert result[0].origin == "provider_429" and result[0].retry_after == 30
+
+
+@pytest.mark.parametrize("http_error,category,error_type", [
+    (httpx.ReadTimeout, "provider_timeout", LLMTimeoutError),
+    (httpx.ConnectError, "transport_error", LLMTransientProviderError),
+])
+def test_failures_without_http_responses_have_no_upstream_status(
+    extract_with_provider_failure, http_error, category, error_type,
+):
+    result = extract_with_provider_failure([http_error(_PRIVATE_PROVIDER_MESSAGE) for _ in range(3)])
+    _assert_provider_failure(result, error_type, status=None, code=None, category=category, attempts=3)
+
+
+def test_transport_failure_during_correction_is_terminal(extract_with_provider_failure):
+    malformed = httpx.Response(200, json={"choices": [{"message": {"content": _PRIVATE_SOURCE}}]})
+    result = extract_with_provider_failure([malformed, _provider_error(503)], llm_max_retries=5)
+    _assert_provider_failure(result, LLMTransientProviderError, status=503, code=None,
+                             category="provider_server_error", attempts=2)
+
+
+def test_validation_correction_cannot_reset_transport_budget(extract_with_provider_failure):
+    result = extract_with_provider_failure([_provider_error(503), _provider_error(400, "json_validate_failed")],
+                                           llm_max_retries=1)
+    _assert_provider_failure(result, ClaimResponseValidationError, status=400, code="json_validate_failed",
+                             category="provider_schema_validation", attempts=2)
+    assert result[0].reason == "provider_json_validate_failed"
+
+
+@pytest.mark.parametrize("retries,attempts", [(0, 1), (5, 2)])
+def test_provider_schema_failure_rethrows_after_one_allowed_correction(
+    extract_with_provider_failure, retries, attempts,
+):
+    result = extract_with_provider_failure([_provider_error(400, "json_validate_failed") for _ in range(attempts)],
+                                           llm_max_retries=retries)
+    _assert_provider_failure(result, ClaimResponseValidationError, status=400, code="json_validate_failed",
+                             category="provider_schema_validation", attempts=attempts)
+    assert result[0].reason == "provider_json_validate_failed"
+
+
+@pytest.mark.parametrize("initial_mode", ["json_schema", "json_object"])
+def test_provider_schema_failure_recovers_through_monitored_json_object_correction(claim_provider, caplog, initial_mode):
+    success = httpx.Response(200, json={
+        "choices": [{"message": {"content": '{"claims": []}'}}], "usage": {"total_tokens": 42},
+    })
+    with claim_provider([_provider_error(400, "json_validate_failed"), success],
+                        claim_extraction_response_format=initial_mode) as (client, attempts, monitor):
+        result = client.extract_claims("paper-1", "chunk-1", 1, _PRIVATE_SOURCE)
+    assert result.claims == []
+    first, correction = (json.loads(request.content) for request in attempts)
+    assert first["response_format"]["type"] == initial_mode
+    assert correction["response_format"] == {"type": "json_object"}
+    assert correction["messages"][:-1] == first["messages"]
+    assert _PRIVATE_PROVIDER_MESSAGE not in correction["messages"][-1]["content"]
+    assert _PRIVATE_SOURCE not in correction["messages"][-1]["content"]
+    reserved = request_token_estimate(first, client.settings.groq_estimated_output_tokens)
+    assert monitor.reported_total("provider.example", "test-model") == 42
+    assert f"local_requests=2 provider_reported_tokens=42 locally_estimated_tokens={reserved}" in caplog.text
+    assert not any(secret in caplog.text for secret in (_PRIVATE_KEY, _PRIVATE_SOURCE, _PRIVATE_PROVIDER_MESSAGE))
+
+
+def test_provider_schema_correction_obeys_quota_preflight_after_rejection(extract_with_provider_failure):
+    result = extract_with_provider_failure([_provider_error(400, "json_validate_failed")],
+                                           llm_requests_per_minute=1, groq_max_throttle_wait_seconds=5)
+    _assert_provider_failure(result, LLMRateLimitError, status=None, code=None, category="local_quota_preflight", attempts=1)
+    assert result[0].origin == "local_preflight"
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_shared_structured_client_keeps_existing_deadline_schema_failure_behavior(claim_provider, bounded):
+    response_format = {"type": "json_schema", "json_schema": {"name": "verification", "schema": {"type": "object"}}}
+    with claim_provider([_provider_error(400, "json_validate_failed")],
+                        claim_extraction_response_format="json_object") as (client, attempts, _):
+        deadline = time.monotonic() + 30 if bounded else None
+        with pytest.raises(ClaimResponseValidationError if bounded else LLMProviderError) as caught:
+            client.structured_completion([{"role": "user", "content": "Return JSON."}], response_format, deadline=deadline)
+    assert len(attempts) == 1
+    assert json.loads(attempts[0].content)["response_format"] == response_format
+    if bounded:
+        assert caught.value.reason == "provider_json_validate_failed"
+
+
+def test_malformed_success_response_keeps_http_status_without_exposing_output(extract_with_provider_failure):
+    result = extract_with_provider_failure([httpx.Response(200, content=_PRIVATE_SOURCE)], llm_max_retries=0)
+    _assert_provider_failure(result, ClaimResponseValidationError, status=200, code=None,
+                             category="response_validation", attempts=1)
+
+
+@pytest.mark.parametrize("options,category,error_type", [
+    ({"llm_tokens_per_minute": 1}, "local_quota_preflight", LLMRateLimitError),
+    ({"llm_api_key": ""}, "configuration", LLMConfigurationError),
+])
+def test_failures_before_dispatch_report_zero_attempts(extract_with_provider_failure, options, category, error_type):
+    result = extract_with_provider_failure([], **options)
+    _assert_provider_failure(result, error_type, status=None, code=None, category=category, attempts=0)

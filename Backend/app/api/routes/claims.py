@@ -3,6 +3,8 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from pymongo.errors import PyMongoError
 
 from app.core.config import get_settings
@@ -23,9 +25,12 @@ from app.modules.embeddings.service import get_embedding_service
 from app.modules.claim_extraction.repository import ClaimRepository
 from app.modules.claim_extraction.service import ClaimExtractionService
 from app.schemas.claims import (
+    ClaimExtractionErrorResponse,
     ClaimExtractionRequest,
     ClaimExtractionResponse,
     ClaimListResponse,
+    ClaimProviderFailureDetails,
+    ClaimRejectionCounts,
     ClaimResponse,
     ClaimVerificationRequest,
     ClaimVerificationResponse,
@@ -40,13 +45,13 @@ router = APIRouter(prefix="/claims", tags=["claims"])
     response_model=ClaimExtractionResponse,
     responses={
         404: {"description": "Paper not found"},
-        429: {"description": "Hosted LLM rate limit"},
-        502: {"description": "Hosted LLM response or provider failure"},
-        503: {"description": "Missing LLM configuration or database unavailable"},
-        504: {"description": "Hosted LLM timeout"},
+        429: {"description": "Hosted LLM rate limit", "model": ClaimExtractionErrorResponse},
+        502: {"description": "Hosted LLM response or provider failure", "model": ClaimExtractionErrorResponse},
+        503: {"description": "Missing LLM configuration or database unavailable", "model": ClaimExtractionErrorResponse},
+        504: {"description": "Hosted LLM timeout", "model": ClaimExtractionErrorResponse},
     },
 )
-async def extract_claims(paper_id: str, request: ClaimExtractionRequest) -> ClaimExtractionResponse:
+async def extract_claims(paper_id: str, request: ClaimExtractionRequest) -> ClaimExtractionResponse | JSONResponse:
     """Extract evidence-grounded claims from a bounded number of paper chunks."""
     try:
         settings = get_settings()
@@ -61,20 +66,22 @@ async def extract_claims(paper_id: str, request: ClaimExtractionRequest) -> Clai
         return ClaimExtractionResponse(**result.__dict__)
     except PaperNotFoundError as error:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
-    except LLMConfigurationError as error:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
-    except LLMRateLimitError as error:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(error)) from error
-    except LLMTimeoutError as error:
-        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(error)) from error
-    except (LLMProviderError, ClaimResponseValidationError) as error:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(error)) from error
     except (ClaimStorageError, PyMongoError, RuntimeError) as error:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="The database is unavailable for claim extraction. Please retry.") from error
     except ClaimExtractionError as error:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
+        status_code = next((code for error_type, code in (
+            (LLMConfigurationError, status.HTTP_503_SERVICE_UNAVAILABLE),
+            (LLMRateLimitError, status.HTTP_429_TOO_MANY_REQUESTS),
+            (LLMTimeoutError, status.HTTP_504_GATEWAY_TIMEOUT),
+            ((LLMProviderError, ClaimResponseValidationError), status.HTTP_502_BAD_GATEWAY),
+        ) if isinstance(error, error_type)), status.HTTP_422_UNPROCESSABLE_CONTENT)
+        detail = error.public_detail or "Claim extraction could not complete. Review the chunk diagnostics."
+        if error.chunk_failure is not None:
+            response = ClaimExtractionErrorResponse.model_validate({"detail": detail, "diagnostics": error.chunk_failure})
+            return JSONResponse(status_code=status_code, content=response.model_dump(mode="json"))
+        raise HTTPException(status_code=status_code, detail=detail) from error
     except Exception as error:
-        logger.exception("Unexpected scientific claim extraction failure")
+        logger.error("Unexpected scientific claim extraction failure type=%s", type(error).__name__)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Claims could not be extracted safely. Please try again.") from error
 
 
@@ -130,10 +137,20 @@ def list_chunk_extraction_states(
         elif extraction_status:
             query["claim_extraction_status"] = extraction_status
         projection = {"_id": 0, "chunk_id": 1, "chunk_index": 1, "page_number": 1,
-                      "claim_extraction_status": 1, "claim_extraction_failure_reason": 1}
+                      "claim_extraction_status": 1, "claim_extraction_failure_reason": 1,
+                      "claim_extraction_failure_diagnostics": 1, "claim_extraction_rejected_count": 1,
+                      "claim_extraction_rejection_counts": 1}
         chunks = list(database.paper_chunks.find(query, projection).sort("chunk_index", 1).skip(skip).limit(limit))
         for chunk in chunks:
             chunk["claim_extraction_status"] = chunk.get("claim_extraction_status") or "pending"
+            for key, model in (("claim_extraction_failure_diagnostics", ClaimProviderFailureDetails),
+                               ("claim_extraction_rejection_counts", ClaimRejectionCounts)):
+                if key in chunk:
+                    try:
+                        chunk[key] = model.model_validate(chunk[key]).model_dump(mode="json")
+                    except ValidationError:
+                        # Historical or manually repaired rows can lack usable diagnostics.
+                        del chunk[key]
         return {"paper_id": paper_id, "chunks": chunks, "total": database.paper_chunks.count_documents(query),
                 "skip": skip, "limit": limit}
     except PaperNotFoundError as error:

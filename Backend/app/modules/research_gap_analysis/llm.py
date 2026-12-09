@@ -143,7 +143,8 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
                 guidance = "Return distinct research questions without repetitions."
             except ScientificValidationError as error:
                 if getattr(error, "structural", False):
-                    reason = "response_schema_rejected"
+                    reason = ("malformed_provider_response" if error.code == "malformed_provider_response"
+                              else "response_schema_rejected")
                 else:
                     reason = "candidate_validation_rejected" if comparison_generation else "scientific_validation_rejected"
                 detail, guidance, field_path = error.code, error.guidance, error.field_path

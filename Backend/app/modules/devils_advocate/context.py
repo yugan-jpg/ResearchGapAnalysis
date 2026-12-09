@@ -1,5 +1,6 @@
 """Pack whole scientific evidence and an explicitly bounded feasibility summary."""
 
+from app.modules.devils_advocate import evaluator
 from app.modules.research_gap_analysis.evidence import _payload_size
 
 
@@ -28,7 +29,7 @@ def _prompt_coverage(coverage):
                                exclude_none=True)
 
 
-def _include_feasibility(payload, coverage, assessment, maximum):
+def _include_feasibility(payload, coverage, assessment, maximum, over_budget):
     if assessment is None:
         return
     result = assessment.result.model_dump(mode="json")
@@ -38,12 +39,13 @@ def _include_feasibility(payload, coverage, assessment, maximum):
                 "datasets", "technical_resources", "reasoning")
     # Count omitted whole detail items, including dimension-level reasoning.
     total_details = len(result["dimensions"]) + sum(len(result[k]) if isinstance(result[k], list) else 1 for k in priority)
+    del coverage.omissions["feasibility_context_budget"]
     coverage.omissions["feasibility_detail_budget"] = total_details
     payload["retrieval_coverage"] = _prompt_coverage(coverage)
     payload["feasibility"] = summary
     payload["feasibility_status"] = "included"
     share = maximum // 5
-    if _payload_size(payload) > maximum or _payload_size(summary) > share:
+    if over_budget() or _payload_size(summary) > share:
         payload.update(feasibility=None, feasibility_status="omitted_for_budget")
         del coverage.omissions["feasibility_detail_budget"]
         coverage.omissions["feasibility_context_budget"] = 1
@@ -55,7 +57,7 @@ def _include_feasibility(payload, coverage, assessment, maximum):
             summary[field] = []
             for item in values:
                 summary[field].append(item)
-                if _payload_size(summary) > share or _payload_size(payload) > maximum:
+                if _payload_size(summary) > share or over_budget():
                     summary[field].pop()
                 else:
                     coverage.omissions["feasibility_detail_budget"] -= 1
@@ -63,13 +65,13 @@ def _include_feasibility(payload, coverage, assessment, maximum):
                 del summary[field]
         else:
             summary[field] = values
-            if _payload_size(summary) > share or _payload_size(payload) > maximum:
+            if _payload_size(summary) > share or over_budget():
                 del summary[field]
             else:
                 coverage.omissions["feasibility_detail_budget"] -= 1
 
 
-def bounded_payload(prepared, config, retrieved, coverage):
+def bounded_payload(prepared, config, retrieved, coverage, *, transport=None):
     gap, required = prepared.gap, prepared.evidence
     passages = {}
     for item in required:
@@ -102,15 +104,28 @@ def bounded_payload(prepared, config, retrieved, coverage):
         coverage.omissions["retrieved_context_budget"] = len(retrieved)
         coverage.limitations.append("critic_context_budget")
         coverage.status = "incomplete"
+    if prepared.feasibility is not None:
+        coverage.omissions["feasibility_context_budget"] = 1
+    token_budget = evaluator.safe_token_budget(transport) if transport is not None else None
+
+    def over_budget():
+        if _payload_size(payload) > config.context_bytes:
+            return "critic_context_budget"
+        if token_budget is not None:
+            request = evaluator.request_size(transport, prepared.premises, payload)
+            if request["estimated_total_tokens"] > token_budget:
+                return "critic_token_budget"
+        return None
+
     payload["retrieval_coverage"] = _prompt_coverage(coverage)
-    if _payload_size(payload) > config.context_bytes:
+    if limit := over_budget():
         coverage.status = "failed" if search_status == "failed" else "incomplete"
         coverage.omissions["required_original_context_budget"] = len(required)
-        if "critic_context_budget" not in coverage.limitations:
-            coverage.limitations.append("critic_context_budget")
+        if limit not in coverage.limitations:
+            coverage.limitations.append(limit)
         return None, [], coverage, payload["feasibility_status"]
 
-    _include_feasibility(payload, coverage, prepared.feasibility, config.context_bytes)
+    # Admit counterevidence before optional feasibility. Preserve the full original pack.
     included = required.copy()
     for item in retrieved:
         added_title = item.paper_title and item.paper_id not in payload["paper_titles"]
@@ -120,7 +135,7 @@ def bounded_payload(prepared, config, retrieved, coverage):
         coverage.included_claims += 1
         coverage.omissions["retrieved_context_budget"] -= 1
         payload["retrieval_coverage"] = _prompt_coverage(coverage)
-        if _payload_size(payload) <= config.context_bytes:
+        if not over_budget():
             included.append(item)
         else:
             payload["evidence"].pop()
@@ -134,12 +149,6 @@ def bounded_payload(prepared, config, retrieved, coverage):
         coverage.limitations.remove("critic_context_budget")
         coverage.status = search_status
     payload["retrieval_coverage"] = _prompt_coverage(coverage)
-    if _payload_size(payload) > config.context_bytes:
-        coverage.status = "failed" if search_status == "failed" else "incomplete"
-        coverage.included_claims = 0
-        coverage.omissions["required_original_context_budget"] = len(required)
-        if "critic_context_budget" not in coverage.limitations:
-            coverage.limitations.append("critic_context_budget")
-        feasibility_status = "omitted_for_budget" if prepared.feasibility else "unavailable"
-        return None, [], coverage, feasibility_status
+    _include_feasibility(payload, coverage, prepared.feasibility, config.context_bytes, over_budget)
+    payload["retrieval_coverage"] = _prompt_coverage(coverage)
     return payload, included, coverage, payload["feasibility_status"]

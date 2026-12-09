@@ -165,3 +165,20 @@ def same_publication(database: Any, left_paper_id: str, right_paper_id: str) -> 
         return True
     right = _publication_identifiers(database, right_paper_id)
     return bool(left & right)
+
+
+def publication_groups(database: Any, paper_ids: set[str]) -> list[list[str]]:
+    """Group stored versions and identical publications with one lineage read per input paper."""
+    groups: list[tuple[set[str], set[tuple[str, str]]]] = []
+    for paper_id in sorted(paper_ids):
+        identifiers = _publication_identifiers(database, paper_id)
+        members = {paper_id}
+        separate = []
+        for other_members, other_identifiers in groups:
+            if identifiers & other_identifiers:
+                members.update(other_members)
+                identifiers.update(other_identifiers)
+            else:
+                separate.append((other_members, other_identifiers))
+        groups = [*separate, (members, identifiers)]
+    return sorted(sorted(members) for members, _ in groups)

@@ -13,20 +13,21 @@ from app.api.routes import devils_advocate as routes
 from app.core.config import Settings
 from app.db.indexes import initialize_database
 from app.main import app
-from app.modules.claim_extraction.errors import LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError
+from app.modules.claim_extraction.errors import (
+    ClaimResponseValidationError, LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError,
+)
 from app.modules.claim_extraction.llm_client import QwenClaimClient
 from app.modules.claim_extraction.usage import UsageMonitor, quota_provider
 from app.modules.contradiction_detection.repository import _digest
-from app.modules.devils_advocate import contract, evaluator, retrieval
+from app.modules.devils_advocate import evaluator, retrieval
 from app.modules.devils_advocate.evaluator import provider_settings
 from app.modules.devils_advocate.service import CriticNotFound, CriticService
 from app.modules.embeddings.errors import EmbeddingUnavailable, VectorSearchError
 from app.modules.feasibility_checker.service import FeasibilityService
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, _payload_size
 from app.modules.research_gap_analysis.jobs import WorkInProgress
-from app.modules.research_gap_analysis.llm import ScientificValidationError
 from app.modules.research_gap_analysis.service import GapService
-from app.schemas.devils_advocate import CriticOutput, RetrievalCoverage
+from app.schemas.devils_advocate import CriticContractDetails
 from app.schemas.research_gaps import ClaimReference
 from test_research_gaps import (
     FakeClient, SAMPLING_CLAIMS, add_comparison, feasibility, generate_limitation, insert_trusted_study,
@@ -55,71 +56,56 @@ class Search:
         return self.hits[:top_k]
 
 
-def assess_statement(text, *refs, **fields):
-    return {"rationale": text, "basis": "evidence" if refs else "logical_reasoning",
-            "evidence_refs": list(refs), **fields}
-
-
-def objection(text, *refs, kind, premise_id=None, design_mismatch=None):
-    return assess_statement(text, *refs, kind=kind, premise_id=premise_id, design_mismatch=design_mismatch)
+def issue(kind, impact, rationale, *refs, **fields):
+    return {"kind": kind, "impact": impact, "rationale": rationale, "refs": list(refs), **fields}
 
 
 def response_for(payload, verdict="supported", role="primary_experimental"):
     trusted = [item for item in payload["evidence"] if item["kind"] == "trusted_claim"]
     originals = [item["reference"] for item in trusted if item["origin"] == "original"]
     retrieved = [item["reference"] for item in trusted if item["origin"] == "retrieved"]
-    quoted = originals[0]
-    assessment = {
-        "verdict": verdict, "verdict_reason": assess_statement("The scoped question remains meaningful.", quoted),
-        "evidence_sufficiency": assess_statement("The study documents the premise in its sample.", quoted, status="sufficient"),
-        "novelty": assess_statement("The bounded search found no directly relevant study.", status="no_relevant_counterevidence", scope=None),
-        "scientific_significance": assess_statement("Resolving this would clarify the scope of the relationship.",
-                                                       quoted, status="meaningful_uncertainty"),
-        "premises": {
-            identifier: {"material": True, "status": "supported", "immaterial_reason": None,
-                         "rationale": "The supplied evidence supports this scoped premise.",
-                         "evidence_refs": ([ref for ref in text.get("source_refs", []) if ref in originals] or [quoted])
-                         if isinstance(text, dict) else [quoted]}
-            for identifier, text in payload["original_premises"].items()
-        },
-        "additional_premises": [], "abstention": None,
-        "evidence_attribution": {item["reference"]: "study_limitation" if item["category"] == "limitation" else role
-                                 for item in trusted},
-        "alternative_explanations": [assess_statement("Sampling and measurement differences could explain the discrepancy.")],
-        "feasibility_objections": [{"dimension": "permissions", "grounding": "unverified", "rationale": None, "evidence_refs": []}],
-        "material_objections": [], "unresolved_concerns": [], "recommended_revisions": [],
-        "supporting_evidence_refs": originals, "counterevidence_refs": [],
+    premises = {
+        key: {"material": True, "status": "supported",
+              "rationale": "The supplied evidence supports this premise within the reported setting.",
+              "refs": ([ref for ref in text.get("source_refs", []) if ref in originals] or originals[:1])
+              if isinstance(text, dict) else originals[:1]}
+        for key, text in payload["original_premises"].items()
     }
+    judgment = {
+        "sufficiency": "sufficient", "significance": "meaningful_uncertainty", "reviewed_no_direct_match": True,
+        "rationale": "The study documents the premises in its sample and the scoped question remains meaningful.",
+    }
+    issues = []
     if verdict == "insufficient_evidence":
-        assessment["verdict_reason"] = assess_statement("The evidence does not establish the material assumption.")
-        assessment["evidence_sufficiency"] = assess_statement("The needed evidence is missing.", status="uncertain")
-        assessment["novelty"] = assess_statement("Coverage is insufficient.", status="insufficient_information", scope=None)
-        assessment["premises"]["P1"].update(status="unresolved", evidence_refs=[])
-        assessment["abstention"] = {"premise_id": "P1", "scope": "Comparability of the sampled populations.",
-                                    "blocker": "The samples were drawn under different coverage.",
-                                    "needed_evidence": "Comparable measures within the same sampling frame."}
-        assessment["unresolved_concerns"] = [assess_statement("Comparability remains unknown.")]
+        judgment.update(sufficiency="uncertain", significance="unresolved", reviewed_no_direct_match=False,
+                        rationale="The available measurements do not establish comparability of the sampled populations.")
+        premises["P1"].update(status="unresolved", refs=[],
+                              rationale="The measurements do not establish comparability of the sampled populations.")
+        issues.append(issue("blocker", "unresolved", "The comparability of the sampled populations is unresolved.",
+                            premise="P1", action="Collect comparable measures within the same sampling frame."))
     elif verdict == "requires_revision":
-        assessment["premises"]["P1"].update(status="unresolved", evidence_refs=[])
-        assessment["material_objections"] = [objection("Coverage does not justify the broad population.", kind="missing_evidence")]
-        assessment["recommended_revisions"] = [{"objection_index": 0, "premise_id": None,
-            "action": "Limit the question to the sampling frame of the cited study.",
-            "intended_effect": "Align the proposed inference with the available measurements."}]
+        judgment.update(sufficiency="uncertain", reviewed_no_direct_match=False)
         if retrieved:
-            assessment["novelty"] = assess_statement("Prior work investigates a restricted context.", retrieved[0],
-                                                        status="partially_investigated", scope="partially_overlapping")
-            assessment["counterevidence_refs"] = retrieved
+            issues.append(issue("prior_work", "repairable", "The existing field study covers only a narrower population.",
+                                retrieved[0], scope="partially_overlapping",
+                                action="Specify the untested population and align the study measurements."))
+        else:
+            anchor = payload["research_question"]
+            issues.append(issue("design", "repairable", "An unspecified sampling frame makes the populations incomparable.",
+                                design={"anchor": "research_question", "excerpt": anchor,
+                                        "requirement": "Use an explicitly defined sampling frame."},
+                                action="Specify the sampling frame and how participants are selected."))
     elif verdict == "rejected":
-        other = retrieved[0]
-        assessment["premises"]["P1"].update(status="refuted", evidence_refs=[other])
-        assessment["novelty"] = assess_statement("A primary study investigated the same scoped question.", other,
-                                                    status="already_addressed", scope="same_scope")
-        assessment["verdict_reason"] = assess_statement("Prior work already addresses the question.", other)
-        assessment["scientific_significance"] = assess_statement("The question repeats a completed investigation.", other, status="limited")
-        assessment["material_objections"] = [objection("The prior study covers the same method and scope.", other,
-                                                       kind="already_addressed")]
-        assessment["counterevidence_refs"] = retrieved
-    return assessment
+        judgment.update(significance="limited", reviewed_no_direct_match=False)
+        issues.append(issue("prior_work", "decisive", "The primary study already answers the question in the same population and setting.",
+                            retrieved[0] if retrieved else originals[-1], scope="same_scope"))
+    cited = {ref for value in [*premises.values(), *issues] for ref in value["refs"]}
+    sources = [
+        {"reference": item["reference"], "role": "study_limitation" if item["category"] == "limitation" else
+         "primary_experimental" if item["origin"] == "original" and role == "review_summary" else role}
+        for item in trusted if item["reference"] in cited
+    ]
+    return {"premises": premises, "sources": sources, "issues": issues, "judgment": judgment}
 
 
 class CriticClient:
@@ -208,12 +194,12 @@ def test_limitation_uses_multiple_trusted_claims_and_context_without_inventing_f
     assert any(item.kind == "source_context" for item in assessment.evidence)
     assert any("Availability of records" in text for text in assessment.original_premises.values())
     assert all("Availability of records" not in query for query in search.queries)
-    assert "cannot establish primary status" in critic.calls[0][0][0]["content"]
+    assert "origin alone" in critic.calls[0][0][0]["content"]
 
     def cite_raw_context(payload):
         result = response_for(payload, "insufficient_evidence")
         raw = next(item["reference"] for item in payload["evidence"] if item["kind"] == "source_context")
-        result["verdict_reason"] = assess_statement("Misuses the raw excerpt as verified evidence.", raw)
+        result["issues"][0]["refs"] = [raw]
         return result
 
     failed, _ = CriticService(db, settings, CriticClient(cite_raw_context), search).assess(
@@ -259,18 +245,19 @@ def test_invalid_model_results_never_persist_verdicts(setup, change):
     def invalid(payload):
         result = response_for(payload, "rejected" if change in {"background_only", "only_missing_evidence"} else "supported")
         if change == "fabricated_ref":
-            result["verdict_reason"]["evidence_refs"] = ["invented-id"]
+            result["premises"]["P1"]["refs"] = ["invented-id"]
         elif change == "missing_premise":
             result["premises"].pop("P1")
         elif change == "invented_quote":
-            result["material_objections"] = [{**assess_statement("Fabricated.", "R1", kind="contrary_evidence"),
-                                               "quote": "This quote was never supplied"}]
+            result["issues"] = [issue("design", "decisive", "The design cannot answer the question.",
+                                      design={"anchor": "research_question", "excerpt": "This quote was never supplied",
+                                              "requirement": "Measure the relevant operating condition."})]
         elif change == "background_only":
-            result["evidence_attribution"]["R1"] = "review_summary"
+            next(source for source in result["sources"] if source["reference"] == "R1")["role"] = "review_summary"
         elif change == "invalid_verdict":
             result["verdict"] = "confirmed_discovery"
         elif change == "only_missing_evidence":
-            result["material_objections"] = [objection("No matching evidence.", kind="missing_evidence")]
+            result["issues"] = [issue("blocker", "decisive", "No matching studies were included in retrieved passages.")]
         elif change == "malformed_json":
             return "{ private error text"
         return result
@@ -293,10 +280,11 @@ def test_provenance_and_trusted_claim_filtering_exclude_raw_and_foreign_hits(set
     db.research_claims.update_one({"claim_id": rejected}, {"$set": {"verification_status": "pending"}})
     search.hits *= 2
     settings = settings.model_copy(update={"critic_retrieval_top_k": 10})
-    critic = CriticClient()
+    critic = CriticClient(lambda payload: response_for(payload, "insufficient_evidence"))
     service = CriticService(db, settings, critic, search)
     assessment, _ = service.assess(gap.gap_id, mode)
-    assert assessment.result.verdict == "supported"
+    assert assessment.result.verdict == "insufficient_evidence"
+    assert assessment.result.novelty.status == "insufficient_information"
     assert assessment.retrieval.excluded_chunks == 2 and assessment.retrieval.contextual_only_chunks == 1
     assert {i.paper_id for i in assessment.evidence if i.origin == "retrieved"} == {"paper-allowed"}
     assert "Untrusted index text" not in critic.calls[0][0][1]["content"]
@@ -322,14 +310,45 @@ def test_saturated_provenance_postfilter_and_claim_cap_report_incomplete_coverag
     assert {"provenance_postfilter_at_limit", "claim_limit"} <= set(result.retrieval.limitations)
 
 
-def test_original_context_over_budget_never_dispatches_critic(setup):
+@pytest.mark.parametrize("budget,reason", [
+    ({"critic_max_context_bytes": 4000}, "critic_context_budget"),
+    ({"critic_tokens_per_minute": 3300}, "critic_token_budget"),
+])
+def test_original_context_over_budget_never_dispatches_critic(setup, budget, reason):
     db, settings, search = setup
     gap = comparison_gap(db, settings, description="Conjecture " + "β" * 1500)
-    settings = settings.model_copy(update={"critic_max_context_bytes": 4000})
+    settings = settings.model_copy(update=budget)
     model = CriticClient()
     result, _ = CriticService(db, settings, model, search).assess(gap.gap_id, "genuine")
-    assert result.status == "incomplete" and result.failure_reason == "critic_context_budget"
+    assert result.status == "incomplete" and result.failure_reason == reason
     assert result.result is None and not model.calls
+    assert GapService(db, settings).get(gap.gap_id, "genuine").current
+    if reason == "critic_token_budget":
+        assert result.diagnostics.token_headroom == 2970
+
+
+def test_token_packing_omits_retrieved_claims_and_keeps_original_qualifiers(setup):
+    db, settings, search = setup
+    settings = settings.model_copy(update={"critic_tokens_per_minute": 8000, "critic_max_completion_tokens": 2048,
+                                          "critic_max_context_bytes": 50000})
+    qualifier = "The authors cannot exclude biases due to this heterogeneity."
+    insert_trusted_study(db, "study", "chunk-study", SAMPLING_CLAIMS, context=qualifier)
+    refs = [ClaimReference(paper_id="study", claim_id=claim_id) for claim_id, _, _ in SAMPLING_CLAIMS]
+    gap = generate_limitation(GapService(db, settings, FakeClient({"candidates": [limitation_proposal()]})), refs)[0][0]
+    for index in range(8):
+        retrieved_study(db, search, suffix=f"field-{index}", text=f"Field observation {index}. " + "Scope and conditions. " * 76)
+    client = CriticClient(lambda payload: response_for(payload, "insufficient_evidence"))
+    service = CriticService(db, settings, client, search)
+    original = service._prepare(gap.gap_id, "genuine").evidence
+    result, _ = service.assess(gap.gap_id, "genuine")
+    assert result.status == "completed" and result.retrieval.status == "incomplete"
+    assert 0 < result.retrieval.included_claims < 8 and result.retrieval.omissions["retrieved_context_budget"] > 0
+    assert [item for item in result.evidence if item.origin == "original"] == original
+    payload = json.loads(client.calls[0][0][1]["content"])
+    assert payload["original_premises"].keys() == result.original_premises.keys()
+    assert any(qualifier in item["quote"] for item in payload["evidence"] if item["kind"] == "source_context")
+    sizing = evaluator.request_size(service.transport, result.original_premises, payload)
+    assert sizing["estimated_total_tokens"] <= sizing["safe_token_budget"] == 7200
 
 
 def test_candidate_and_retrieved_instruction_strings_are_untrusted_data(setup):
@@ -418,7 +437,7 @@ def test_readiness_budget_changes_assessment_identity_and_preserves_historical_r
     old_coverage = original.retrieval.model_dump(mode="json", exclude={"searched_at", "stage_ms", "embedding_before", "embedding_after"})
     old_fingerprint = _digest([stored["input_fingerprint"], [item.model_dump(mode="json") for item in original.evidence],
                                old_coverage, old_config, original.feasibility_status, original.feasibility_assessment_id,
-                               original.feasibility_result_fingerprint])
+                               original.feasibility_result_fingerprint, original.contract_details.publication_groups])
     collection.update_one({"_id": original.assessment_id}, {"$set": {"retrieval_config": old_config,
                                                                       "assessment_fingerprint": old_fingerprint}})
     historical = service.get(original.assessment_id, "genuine")
@@ -582,44 +601,6 @@ def test_provider_overrides_and_accounting_share_only_host_and_model(setup, monk
     assert monitor._state[("api.groq.com", model)]["reported_tokens"] == 7
 
 
-@pytest.mark.parametrize("search_status", ["complete", "empty", "incomplete", "failed"])
-@pytest.mark.parametrize("novelty", ["insufficient_information", "partially_investigated", "already_addressed",
-                                     "no_relevant_counterevidence"])
-def test_coverage_specific_prompt_schema_and_validator_agree(setup, search_status, novelty):
-    db, settings, search = setup
-    gap = comparison_gap(db, settings)
-    prepared = CriticService(db, settings, CriticClient(), search)._prepare(gap.gap_id, "genuine")
-    evidence = prepared.evidence
-    pack = {"original_premises": prepared.premises, "evidence": [item.model_dump() for item in evidence]}
-    output = response_for(pack, "insufficient_evidence")
-    if novelty in contract.PRIOR_SCOPES:
-        ref = evidence[0].reference
-        output["novelty"] = assess_statement("A primary study examined this scope.", ref, status=novelty,
-                                              scope=contract.PRIOR_SCOPES[novelty])
-        output["counterevidence_refs"] = [ref]
-        if novelty == "already_addressed":
-            output.update(verdict="rejected", abstention=None,
-                          material_objections=[objection("The primary study addressed this scope.", ref, kind="already_addressed")])
-    else:
-        output["novelty"]["status"] = novelty
-    coverage = RetrievalCoverage(status=search_status, searched_at=datetime.now(timezone.utc), queries_planned=4,
-                                 queries_completed=4, queries_at_limit=0, eligible_chunks=0, contextual_only_chunks=0,
-                                 excluded_chunks=0, included_claims=int(search_status == "complete"), limitations=[])
-    instructions, fmt = evaluator.request_contract(coverage, {item.reference for item in evidence}, prepared.premises,
-                                                    prepared.premises)
-    allowed = fmt["json_schema"]["schema"]["$defs"]["NoveltyJudgment"]["properties"]["status"]["enum"]
-    assert f"Allowed novelty.status values are {', '.join(allowed)}." in instructions
-    assert set(allowed) == set(contract.novelty_choices(coverage))
-    verdicts = fmt["json_schema"]["schema"]["properties"]["verdict"]["enum"]
-    assert ("supported" in verdicts) == (search_status == "complete")
-    parsed = CriticOutput.model_validate(output)
-    if novelty in allowed:
-        contract.validate_result(parsed, evidence, prepared.premises, coverage)
-    else:
-        with pytest.raises(ScientificValidationError, match="incomplete_novelty_search"):
-            contract.validate_result(parsed, evidence, prepared.premises, coverage)
-
-
 @pytest.mark.parametrize("role,expected", [("primary_qualitative", "completed"), ("review_summary", "failed")])
 def test_incomplete_retrieval_can_reject_only_with_decisive_primary_evidence(setup, role, expected):
     db, settings, search = setup
@@ -634,22 +615,22 @@ def test_incomplete_retrieval_can_reject_only_with_decisive_primary_evidence(set
         assert item.result.verdict == "rejected"
     else:
         assert item.result is None and item.diagnostics.validation_rule == "novelty_without_primary_evidence"
-        assert item.diagnostics.output_field == "novelty.evidence_refs"
+        assert item.diagnostics.output_field == "issues.0.refs"
 
 
-def test_cited_absence_gets_its_own_validation_diagnostic(setup):
+def test_conflicting_novelty_judgments_have_sanitized_diagnostics(setup):
     db, settings, search = setup
     gap = comparison_gap(db, settings)
     retrieved_study(db, search)
 
     def invalid(payload):
-        output = response_for(payload)
-        output["novelty"] = assess_statement("Claims absence.", "R1", status="no_relevant_counterevidence", scope=None)
+        output = response_for(payload, "rejected")
+        output["judgment"]["reviewed_no_direct_match"] = True
         return output
 
     result, _ = CriticService(db, settings, CriticClient(invalid), search).assess(gap.gap_id, "genuine")
-    assert result.status == "failed" and result.diagnostics.validation_rule == "invalid_novelty_citations"
-    assert result.diagnostics.output_field == "novelty.evidence_refs"
+    assert result.status == "failed" and result.diagnostics.validation_rule == "judgment_conflict"
+    assert result.diagnostics.output_field == "judgment.reviewed_no_direct_match"
 
 
 def test_embedding_readiness_and_critic_retrieval_settings_are_independent(monkeypatch):
@@ -918,7 +899,7 @@ def test_incomplete_search_still_blocks_supported_with_an_allowed_novelty_value(
 
     def unsupported(payload):
         output = response_for(payload)
-        output["novelty"]["status"] = "insufficient_information"
+        output["judgment"]["reviewed_no_direct_match"] = False
         return output
 
     result, _ = CriticService(db, settings, CriticClient(unsupported), search).assess(gap.gap_id, "genuine")
@@ -932,26 +913,28 @@ def test_wire_roster_and_canonical_api_result_work_in_both_modes(setup, mode):
     settings = settings.model_copy(update={"critic_response_format": mode})
     gap = comparison_gap(db, settings, description="Our scoped comparison of calibration conditions. " * 26)
     retrieved_study(db, search)
-    model = CriticClient()
+    model = CriticClient(lambda payload: {"output": response_for(payload)}) if mode == "json_object" else CriticClient()
     result, _ = CriticService(db, settings, model, search).assess(gap.gap_id, "genuine")
     assert result.current and result.status == "completed" and len(model.calls) == 1
-    assert result.prompt_version == "devils-advocate-v3"
-    assert result.contract_details.version == "critic-contract-v3"
+    assert result.prompt_version == "devils-advocate-v4"
+    assert result.contract_details.version == "critic-contract-v4"
+    assert result.contract_details.verdict_policy_version == "critic-verdict-v1"
+    assert result.diagnostics.response_format == mode
     assert result.result.premises[0].premise == gap.description and len(gap.description) > 1200
     messages, response_format, _ = model.calls[0]
     if mode == "json_object":
         assert response_format == {"type": "json_object"}
-        shape = json.loads(messages[0]["content"].split("Contract:\n", 1)[1])
-        roster = shape["output"]["evidence_attribution"]
-        premise_ids = shape["output"]["premises"]
-        premise_fields = shape["types"]["PremiseJudgment"]
+        root, definitions = messages[0]["content"].split("\nRoot fields: ", 1)[1].split("\nType definitions: ", 1)
+        shape = json.loads(root)
+        assert set(shape) == {"premises", "sources", "issues", "judgment", "methodology?"}
+        premise_ids = shape["premises"]
+        premise_fields = json.loads(definitions)["PremiseJudgment"]
     else:
         assert response_format["type"] == "json_schema"
         schema = response_format["json_schema"]["schema"]
-        roster = schema["properties"]["evidence_attribution"]["required"]
+        assert "verdict" not in schema["properties"]
         premise_ids = schema["properties"]["premises"]["required"]
         premise_fields = schema["$defs"]["PremiseJudgment"]["properties"]
-    assert set(roster) == {item.reference for item in result.evidence if item.kind == "trusted_claim"}
     assert set(premise_ids) == set(result.original_premises)
     assert "premise" not in premise_fields
 
@@ -965,51 +948,110 @@ def test_duplicate_wire_alias_fails_as_structural_without_exposing_content(setup
 
     def duplicate(payload):
         result = response_for(payload)
+        if mode == "json_object":
+            result = {"output": result}
         raw = json.dumps(result)
-        return raw.replace('"R1": "primary_experimental"', '"R1": "unclear", "R1": "primary_experimental", '
-                           '"private-alias": "unclear", "private-alias": "unclear"', 1)
+        return raw.replace('"P1": {', '"P1": {}, "P1": {"private-alias": 1, "private-alias": 2, ', 1)
 
     model = CriticClient(duplicate)
     result, _ = CriticService(db, settings, model, search).assess(gap.gap_id, "genuine")
     assert result.status == "failed" and result.result is None and len(model.calls) == 1
     assert result.failure_reason == "response_schema_rejected"
     assert result.diagnostics.validation_rule == "duplicate_json_key"
-    assert result.diagnostics.output_field == "evidence_attribution.R1"
+    assert result.diagnostics.output_field == "premises.P1"
+    assert result.diagnostics.structural_failure == "duplicate_key"
+    assert result.diagnostics.response_format == mode
     assert result.diagnostics.violation_count == 2
     assert "private-alias" not in result.model_dump_json()
 
 
-def test_aggregated_scientific_issues_persist_and_failed_successor_preserves_historical_result(setup):
+@pytest.mark.parametrize(("reason", "failure"), [("provider_json_validate_failed", "provider_schema"),
+                                                ("truncated_response", "truncated"),
+                                                ("malformed_response", "provider_envelope")])
+def test_provider_structure_failure_records_mode_without_guessing_output_location(setup, reason, failure):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    retrieved_study(db, search)
+    model = CriticClient(ClaimResponseValidationError("private upstream text", reason))
+    assessment, _ = CriticService(db, settings, model, search).assess(gap.gap_id, "genuine")
+    assert len(model.calls) == 1 and assessment.status == "failed" and assessment.result is None
+    assert assessment.diagnostics.response_format == "json_object"
+    assert assessment.diagnostics.structural_failure == failure and assessment.diagnostics.output_field is None
+    assert "private upstream text" not in assessment.model_dump_json()
+
+
+def test_publication_groups_keep_versions_together_and_stale_after_identity_changes(setup):
+    db, settings, search = setup
+    gap = comparison_gap(db, settings)
+    parent, _, _ = retrieved_study(db, search, suffix="parent", text="Our test used a stable supply.")
+    version, _, _ = retrieved_study(db, search, suffix="version", text="Our reported calibration used one instrument.")
+    doi_copy, _, _ = retrieved_study(db, search, suffix="doi-copy", text="Our bench study rechecked the stable supply.")
+    db.papers.update_one({"paper_id": version}, {"$set": {"version_of_paper_id": parent}})
+    db.papers.update_one({"paper_id": parent}, {"$set": {"metadata.doi": "https://doi.org/10.0000/example"}})
+    db.papers.update_one({"paper_id": doi_copy}, {"$set": {"metadata.doi": "DOI:10.0000/EXAMPLE"}})
+    service = CriticService(db, settings, CriticClient(), search)
+    first, _ = service.assess(gap.gap_id, "genuine")
+    assert first.current
+    assert sorted([parent, version, doi_copy]) in first.contract_details.publication_groups
+    db.papers.update_one({"paper_id": doi_copy}, {"$unset": {"metadata.doi": ""}})
+    stale = service.get(first.assessment_id, "genuine")
+    assert stale.status == "stale" and stale.result == first.result
+    successor, reused = service.assess(gap.gap_id, "genuine", first.assessment_id)
+    assert successor.current and not reused and successor.assessment_fingerprint != first.assessment_fingerprint
+    assert [doi_copy] in successor.contract_details.publication_groups
+
+
+@pytest.mark.parametrize("version", ["v1", "v2", "v3"])
+def test_failed_successor_preserves_historical_result(setup, version):
+    from app.modules.devils_advocate.service import _assessment_fingerprint, _result_fingerprint
+
     db, settings, search = setup
     gap = comparison_gap(db, settings)
     retrieved_study(db, search)
     service = CriticService(db, settings, CriticClient(), search)
     initial, _ = service.assess(gap.gap_id, "genuine")
-    # A v2 assessment contains the same public result but lacks v3 contract details.
-    from app.modules.devils_advocate.service import _result_fingerprint
     collection = db.devils_advocate_assessments
-    collection.update_one({"_id": initial.assessment_id}, {"$unset": {"contract_details": ""}, "$set": {
-        "result_fingerprint": _result_fingerprint(initial.result), "prompt_version": "devils-advocate-v2",
-    }})
+    details = CriticContractDetails(premise_source_refs={}, qualifier_refs={}, immaterial_reasons={},
+                                   additional_premise_ids=[], novelty_scope=None, material_objections=[],
+                                   recommended_revisions=[], feasibility_objections=[], abstention=None) if version == "v3" else None
+    legacy_key = "legacy-input"
+    legacy_id = "critic:" + _digest([legacy_key, 0])
+    row = collection.find_one({"_id": initial.assessment_id})
+    if version == "v1":
+        config = row["retrieval_config"]
+        config["version"] = "critic-retrieval-v1"
+        del config["embedding_readiness_timeout_seconds"]
+        coverage_fields = ("status", "scope", "corpus_freshness", "queries_planned", "queries_completed",
+                           "queries_at_limit", "eligible_chunks", "contextual_only_chunks", "excluded_chunks",
+                           "included_claims", "limitations")
+        coverage = row["retrieval"] = {key: row["retrieval"][key] for key in (*coverage_fields, "searched_at")}
+        fingerprint = _digest([legacy_key, [item.model_dump(mode="json") for item in initial.evidence],
+                               {key: coverage[key] for key in coverage_fields}, config, initial.feasibility_status, None])
+    else:
+        fingerprint = _assessment_fingerprint(legacy_key, initial.evidence, initial.retrieval,
+                                              initial.retrieval_config, initial.feasibility_status, None)
+    collection.insert_one({**row, "_id": legacy_id, "assessment_id": legacy_id,
+        "contract_details": details.model_dump(mode="json") if details else None,
+        "result_fingerprint": _result_fingerprint(initial.result, details), "prompt_version": f"devils-advocate-{version}",
+        "input_fingerprint": legacy_key, "assessment_fingerprint": fingerprint,
+    })
 
     def invalid(payload):
-        result = response_for(payload)
-        del result["evidence_attribution"]["R1"]
-        del result["premises"]["P1"]
-        result["verdict_reason"]["evidence_refs"] = ["private-alias"]
-        return result
+        output = response_for(payload)
+        output["premises"]["P1"]["refs"] = ["private-alias"]
+        output["sources"].append({"reference": "private-source", "role": "unclear"})
+        return output
 
-    failed, _ = CriticService(db, settings, CriticClient(invalid), search).assess(gap.gap_id, "genuine", initial.assessment_id)
+    failed, _ = CriticService(db, settings, CriticClient(invalid), search).assess(gap.gap_id, "genuine", legacy_id)
     assert failed.status == "failed" and failed.result is None and not failed.current
-    assert failed.diagnostics.validation_rule == "source_attribution"
-    assert failed.diagnostics.output_field == "evidence_attribution"
+    assert failed.diagnostics.validation_rule == "invalid_evidence_reference"
+    assert failed.diagnostics.output_field == "premises.P1.refs"
     assert failed.diagnostics.violation_count == 3
-    assert {entry.rule for entry in failed.diagnostics.violations} == {
-        "source_attribution", "premise_coverage", "invalid_evidence_reference"
-    }
+    assert {entry.rule for entry in failed.diagnostics.violations} == {"source_attribution", "invalid_evidence_reference"}
     assert "private-alias" not in repr(collection.find_one({"_id": failed.assessment_id}))
-    before = service.get(initial.assessment_id, "genuine")
-    assert before.result == initial.result and before.contract_details is None
+    before = service.get(legacy_id, "genuine")
+    assert before.status == "stale" and before.failure_reason == "stale_evidence"
+    assert before.result == initial.result and before.contract_details == details
 
 
 def test_equal_retrieved_quotes_from_independent_papers_keep_distinct_aliases(setup):

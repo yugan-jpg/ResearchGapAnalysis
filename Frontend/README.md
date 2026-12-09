@@ -39,13 +39,13 @@ Optional: copy `.env.example` to `.env`, set `VITE_API_BASE_URL` to your FastAPI
 
 ## Confirmed paper API contract
 
-All paths are centralised in `src/config/api.js`. The analysis route remains configurable for a later backend phase.
+All paths are centralised in `src/config/api.js`. The backend now exposes the Phase 9 analysis contract. The existing React analysis screen still expects the earlier synchronous response shape.
 
 | Operation | Request | Successful response |
 | --- | --- | --- |
 | List papers | `GET /api/papers` | `{ "papers": [Paper], "total": 0, "skip": 0, "limit": 20 }` |
 | Upload one PDF | `POST /api/papers/upload`, multipart field `file` | `PaperUploadResponse` |
-| Analyze | `POST /api/analysis`, `{ "question": "...", "paper_ids": ["..."] }` | `AnalysisResponse` when implemented |
+| Start analysis | `POST /api/analysis`, `{ "paper_ids": ["reviewed-id"], "provenance_mode": "genuine" }` | `202 AnalysisProgress` with `run_id` |
 
 When multiple PDFs are selected, the frontend sends one request per PDF to the single-file upload endpoint and keeps completed uploads visible if a later file fails.
 
@@ -73,9 +73,10 @@ When multiple PDFs are selected, the frontend sends one request per PDF to the s
 
 The **Load example data** button is the only mock-data path and labels its results as examples; it never means that a backend is connected.
 
-## Backend details needed for final integration
+## Phase 9 integration
 
-- Actual FastAPI base URL, endpoint paths, and `/api` prefix decision.
-- Exact uploads, JSON schema, paper-ID field, status values, upload limits, and processing-status update method (polling, SSE, or WebSocket).
-- Final analysis/citation fields, page-number convention, and optional safe PDF/passage URL.
-- Development and deployment CORS origins, plus authentication design if required.
+- Add explicit selection of one to three processed, reviewed papers with matching provenance. Persist the returned run ID across refresh.
+- Poll `GET /api/analysis/{run_id}`. Present stage statuses and quota waits, and use `POST /api/analysis/{run_id}/continue` when continuation is available.
+- Load `GET /api/analysis/{run_id}/results` and map ranked candidates, one-based evidence pages and exact quotations into the UI. Show assessment failures and abstention separately from ranking.
+
+The JSON example above describes the current UI's example-data shape. The backend runbook documents the live request and response schemas and the Swagger smoke procedure. [Phase 9 API](../Backend/README.md#phase-9--pipeline-and-ranked-results)

@@ -271,11 +271,11 @@ $gapId = '<current-gap-id>'
 .\.venv\Scripts\python.exe scripts\diagnose_critic_retrieval.py $gapId --provenance-mode genuine
 ```
 
-The CLI retrieves and packs evidence twice using a single local encoder instance and the configured Atlas index. It performs read-only database operations, uses no critic quota, and creates no assessment. The first probe reports the actual cold readiness state. The second waits for readiness, then measures the warmed search in the same process. `--warm-wait-seconds` controls the separate wait between probes and defaults to 90. If the first request times out waiting for initialization, local model loading may still be running. A timed-out encode also retains its shared encoder slot until it finishes.
+The CLI retrieves and packs evidence twice using a single local encoder instance and the configured Atlas index. It performs read-only database operations, uses no critic quota, and creates no assessment. The first probe reports the cold readiness state. The second waits for readiness, then measures the warmed search. `--warm-wait-seconds` defaults to 90. Local loading can continue after a readiness timeout, and an encode that times out retains its slot until it finishes. Check `context_fits`, `safe_token_budget` and `request_preflight.estimated_total_tokens` before dispatch.
 
 Compare `retrieval_config.embedding_readiness_timeout_seconds` and `retrieval_config.timeout_seconds` with `embedding_before`, `embedding_after`, `stage_ms`, `failed_stage`, `execution`, and `limitations`. If the readiness wait expires, Swagger returns HTTP 503 with `embedding_initialization_unavailable`, `failed_stage: initialization` in `retrieval`, and zero queries attempted. A deadline after readiness appears under `retrieval_deadline` in the retrieval limitations. Review `queries_completed`, `queries_at_limit`, `eligible_claims_by_paper`, `selected_claims_by_paper`, the packed claim identifiers, and `omissions`. The per-paper selected counts describe ranking before the context budget is applied. Four completed queries describe execution within the indexed corpus. Trusted-claim limits, provenance filtering, and context omissions can still leave coverage incomplete.
 
-**Stage 2 — One critic evaluation.** After the offline contract regressions pass, confirm that the candidate and evidence are still current and check quota headroom for the evidence payload, prompt, schema, request wrapper, and configured completion reservation. The prior successful cold and warm retrieval observations stand. Start the updated backend and open [Swagger UI](http://127.0.0.1:8000/docs). Use `POST /api/research-gaps/{gap_id}/devils-advocate` for the candidate.
+**Stage 2 — One approved critic evaluation.** Use Qwen 3.8 27B, `CRITIC_RESPONSE_FORMAT=json_object`, and zero retries. Set `CRITIC_TOKENS_PER_MINUTE` to the actual account/model limit. The example uses 8,000 TPM, which gives a fresh-window budget of 7,200 with the 90% safety setting. The 2,048-token completion reserve counts toward that cap. The packer keeps original premises, evidence and qualifiers whole and admits ranked retrieved evidence before optional feasibility detail. Omitted retrieved evidence makes coverage incomplete. If the required pack exceeds the token budget, the critic returns an incomplete assessment with `critic_token_budget` before dispatch. Compare the preflight estimate with current safe headroom before posting. [Swagger UI](http://127.0.0.1:8000/docs)
 
 ```json
 {"provenance_mode":"genuine"}
@@ -289,11 +289,62 @@ To deliberately run a successor of an existing assessment, send the same POST wi
 
 The successor is tied to the requested predecessor and the current inputs. Repeating that pair reuses its existing revision, including recorded failures. For the same inputs, explicitly selecting an expired processing assessment reclaims that assessment ID and lease. If the inputs changed, the request creates or reuses a successor linked to the prior ID. A live lease can return HTTP 409. Use `X-Assessment-ID` and `X-Assessment-Reused` to confirm whether the request used a new evaluation.
 
-Read `GET /api/research-gaps/{gap_id}/devils-advocate/assessments/{assessment_id}?provenance_mode=genuine` for the recorded outcome. Confirm `prompt_version: devils-advocate-v3` and, for a completed assessment, `contract_details.version: critic-contract-v3`. Capture HTTP status, `result.verdict` when present, `retrieval.status`, evidence aliases and exact citations, `feasibility_status`, and `diagnostics`. `diagnostics.attempts` distinguishes provider-reported input, completion, and total tokens from estimated input, reserved completion, and the running provider/model total. For failures, record `failed_stage`, `validation_rule`, `output_field`, `violations`, `violation_count`, `violations_truncated`, `rate_limit_origin`, and `token_headroom` when available. The default is one provider dispatch, with zero retries. If this dispatch fails, review the aggregate diagnostics offline before undertaking any further validation. An incomplete search permits uncertainty or findings grounded in direct trusted primary evidence. An unfavorable verdict can be a successful scientific critique.
+Read `GET /api/research-gaps/{gap_id}/devils-advocate/assessments/{assessment_id}?provenance_mode=genuine`. Confirm `prompt_version: devils-advocate-v4` and, on completion, `contract_details.version: critic-contract-v4` and `verdict_policy_version: critic-verdict-v1`. A single provider response supplies premise statuses, cited-source roles, scoped issues and scientific judgments. The backend derives the verdict and resolves exact citations. Review the verdict alongside retrieval coverage, source quotations, qualifier links and publication groups. `diagnostics.attempts` records estimated and provider-reported usage separately. Failures can include the attempted `response_format`, `structural_failure`, a sanitized `output_field`, bounded violations and quota diagnostics.
 
-**Stage 3 — Distinct decisive evidence.** Use a different current genuine candidate whose trusted sources directly support or refute a material premise. Check that the cited quotation, page, source role, population, and method actually match the conclusion. Verify that evidence-based revision or rejection follows from the cited study even if retrieval coverage is incomplete. Document misses and abstentions along with defensible findings. A successful HTTP response demonstrates operation. Genuine comparison-driven discovery still requires a defensible candidate grounded in a verified comparison.
+**Synthetic smoke test.** After approval, run one `supported` fixture before the genuine request. The runner uses isolated fixture evidence and prints the synthetic assistant message only when explicitly requested.
+
+```powershell
+$safeTokens = [int](Read-Host 'Verified safe token headroom')
+.\.venv\Scripts\python.exe scripts\critic_v4_pilot.py supported --dispatch-synthetic --available-tokens $safeTokens --show-synthetic-output
+```
+
+Expect `supported` and contextual partial overlap for the synthetic control. On the genuine case, verify citations, qualifiers and scope. An evidence-backed abstention can be a completed assessment. For future orchestration, retain prior-stage results and record the critic's `status`, `failure_reason` and diagnostics. Only completed, current assessments supply a scientific verdict.
 
 Historical assessments remain readable, with response redaction when original source provenance is no longer eligible. `retrieval_config.embedding_readiness_timeout_seconds` is null for assessments created before the independent budget was recorded. This validation protocol has to be exercised in the intended live environment before operational readiness can be established.
+
+### Phase 9 — Pipeline and ranked results
+
+Run the MVP with one Uvicorn worker. Analysis checkpoints use the existing `analysis_runs` collection. An initialized database needs no new indexes or migration for this phase. Keep the existing provider credentials, independent verifier, token limits and Atlas Vector Search configuration. The pipeline uses the same provider/model quota monitor as the standalone phases.
+
+| Endpoint | Input | Response |
+| --- | --- | --- |
+| `POST /api/analysis` | JSON `AnalysisStart` | `202 AnalysisProgress` |
+| `POST /api/analysis/upload` | One multipart `file`, with analysis options as query parameters | `202 AnalysisProgress` |
+| `GET /api/analysis/{run_id}` | No body | `200 AnalysisProgress` |
+| `POST /api/analysis/{run_id}/continue` | No body | `202 AnalysisProgress` |
+| `GET /api/analysis/{run_id}/results` | No body | `200 AnalysisResults`, including available partial results |
+
+```json
+{
+  "paper_ids": ["reviewed-paper-id"],
+  "provenance_mode": "genuine",
+  "question": "Sampling comparability demo",
+  "max_chunks_per_paper": 2,
+  "max_comparisons": 2,
+  "max_assessments": 3,
+  "include_critic": true
+}
+```
+
+`paper_ids` requires one to three distinct, processed IDs from the same reviewed provenance. `provenance_mode` defaults to `genuine`. Use `synthetic` explicitly for synthetic papers. `question` is optional and serves as the run label. The three bounds default to 2, 2, and 3 and accept 1–4, 1–4, and 1–5 respectively. The last bound applies per assessment stage. The upload route reuses PDF ingestion and can reuse exact duplicates. Newly uploaded PDFs wait in `awaiting_provenance` until classified through the existing operator review workflow.
+
+**Progress.** `AnalysisProgress` includes `run_id`, the normalized `request`, `status`, `active_stage`, `stages`, `can_continue`, `reason`, `retry_after_seconds`, and UTC creation and update times. Stages cover ingestion, embeddings, extraction and independent verification, structural similarity, contradiction detection, gap generation, feasibility, Devil's Advocate, and ranking. Each stage carries a status and `units`. Unit results include `key`, `status`, `reason`, `details`, and `retry_after_seconds`. Details include stage-specific counts or persisted IDs. Stage and unit statuses distinguish empty work, partial work, skips, and failures.
+
+Poll every few seconds while the run is `queued` or `running`. A pass works on at most ten sequential work items. `paused` indicates a pass limit, additional work, a busy worker, a quota wait, or expired ownership after interruption. Continue explicitly when `can_continue` is true. The service reuses completed checkpoints and the previous phases' cached work. An active lease or missing provenance review returns `409`. A pending quota wait returns `429` with `Retry-After`. `completed`, `partial`, and `failed` are terminal. A partial run can contain valid ranked candidates even when the critic failed.
+
+**Results.** `AnalysisResults` includes `run`, `candidates`, `warnings`, and `interpretation_status: "unverified"`. Each candidate has the current `gap`, its `ranking`, nullable `feasibility` and `critic` assessments, and each stage's nullable outcome. Use `gap.evidence` for exact quotations, one-based page numbers, paper IDs and chunk IDs. Trusted claim evidence adds claim IDs, and comparison evidence adds the comparison ID. Critic citations resolve against `critic.evidence`. Candidate and assessment freshness are checked when results are read.
+
+Ranking is deterministic and sends no model request. It starts at 50 and adds each known factor's `weight × (value − 0.5)`. The weights are 20 for significance, 25 for evidence strength, 15 for methodological relevance, 10 for corpus novelty, 10 for feasibility and 20 for the critic. Unknown or unavailable factors add zero. Negative findings can lower the score. The result includes each factor's state, rationale, adjustment, and citation aliases when available. Ties use assessed weight and then gap ID. The score is advisory and corpus-limited. The results show up to twelve current candidates from the work performed.
+
+#### Authorized Swagger smoke test
+
+1. From `Backend`, start the API with `..venvScriptspython.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1`. Use the normal initialized database and confirm the verifier and provider quotas. [Swagger UI](http://127.0.0.1:8000/docs)
+2. In Swagger, call `GET /api/papers?limit=100`. Select a processed `genuine` paper with a verified limitation for the first smoke. Select two reviewed independent papers when testing the comparison branch.
+3. Execute `POST /api/analysis` with the JSON above and actual paper IDs. Copy the returned run ID. Poll `GET /api/analysis/{run_id}`. If paused, check the reason and quota, then call `POST /api/analysis/{run_id}/continue` when allowed.
+4. Call `GET /api/analysis/{run_id}/results`. Inspect evidence quotations, page numbers, rank factors and assessment outcomes. If the critic fails, confirm the candidate and feasibility result remain visible.
+5. To exercise PDF intake separately, use `POST /api/analysis/upload`. Verify an unreviewed PDF remains in `awaiting_provenance`. Use the documented provenance review process, then continue with the same run ID.
+
+This bounded path samples documents and comparisons. Empty outcomes can reflect a limited scan or the absence of an eligible anchor. Phase 8 live scientific validation, comprehensive discovery and scientific benchmarking remain separate.
 
 ---
 

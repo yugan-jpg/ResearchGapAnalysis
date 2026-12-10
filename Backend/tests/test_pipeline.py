@@ -12,8 +12,8 @@ from app.main import app
 from app.modules.claim_extraction.errors import LLMRateLimitError
 from app.modules.devils_advocate.service import CriticService
 from app.modules.feasibility_checker.service import FeasibilityService
-from app.modules.pipeline import service as pipeline
-from app.modules.pipeline.stages import StageResult
+from app.modules.pipeline import service as pipeline, stages as stage_module
+from app.modules.pipeline.stages import PipelineStages, StageResult
 from app.modules.research_gap_analysis.service import GapService
 from app.schemas.pipeline import AnalysisStart
 from test_devils_advocate import CriticClient, Search, response_for
@@ -63,8 +63,8 @@ class Stages:
         return StageResult("empty", {"gap_ids": []})
 
     def feasibility(self, gap, mode):
-        result, _ = FeasibilityService(self.db, self.settings, FakeClient(feasibility())).assess(gap, mode)
-        return StageResult("completed", {"assessment_id": result.assessment_id})
+        result, reused = FeasibilityService(self.db, self.settings, FakeClient(feasibility())).assess(gap, mode)
+        return StageResult("completed", {"assessment_id": result.assessment_id, "reused": reused})
 
     def critic(self, gap, mode):
         if self.critic_failure:
@@ -141,6 +141,145 @@ def test_pipeline_rate_limit_defers_and_resumes_the_same_work_item(setup):
         ("extract", "paper-a", False), ("extract", "paper-a", True),
     ]
     assert stages.calls.count(("embed", "paper-a")) == 1
+
+
+@pytest.mark.parametrize("can_fit", [True, False])
+def test_resume_gap_quota_checkpoint_keeps_prior_candidates(setup, monkeypatch, can_fit):
+    service, stages = setup
+    attempted = []
+
+    def generate_limitation(paper, mode, limit):
+        attempted.append(paper)
+        if len(attempted) == 1:
+            raise LLMRateLimitError("Previous quota preflight", origin="local_preflight")
+        if paper == "paper-a" and not can_fit:
+            limited = stages.settings.model_copy(update={"gap_generation_max_request_tokens": 1})
+            GapService(service.db, limited, FakeClient({"candidates": []})).generate([stages.comparison], mode)
+        return StageResult("empty", {"gap_ids": []})
+
+    monkeypatch.setattr(stages, "generate_limitation", generate_limitation)
+    client = TestClient(app)
+    run_id = client.post("/api/analysis", json={"paper_ids": ["paper-a", "paper-b"], "include_critic": False}).json()["run_id"]
+    paused = client.get(f"/api/analysis/{run_id}").json()
+    assert paused["status"] == "paused" and paused["reason"] == "rate_limited" and paused["can_continue"]
+    units = next(stage for stage in paused["stages"] if stage["stage"] == "gap_generation")["units"]
+    prior, deferred = units
+    assert prior["status"] == "completed" and prior["details"]["gap_ids"]
+    assert deferred["status"] == "deferred" and deferred["key"] == "paper-a"
+
+    resumed = finish(client, run_id)
+    units = next(stage for stage in resumed["stages"] if stage["stage"] == "gap_generation")["units"]
+    assert units[0] == prior and resumed["status"] == ("completed" if can_fit else "partial")
+    assert not resumed["can_continue"] and units[1]["reason"] == (None if can_fit else "gap_token_budget_exceeded")
+    assert attempted == ["paper-a", "paper-a", "paper-b"]
+    assert stages.calls.count(("generate_comparison", (stages.comparison,))) == 1
+    candidates = client.get(f"/api/analysis/{run_id}/results").json()["candidates"]
+    assert [row["gap"]["gap_id"] for row in candidates] == prior["details"]["gap_ids"]
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "exhausted", "oversized", "legacy"])
+def test_assessment_quota_continuation_preserves_checkpoints_and_updates_ranking(setup, monkeypatch, outcome):
+    service, stages = setup
+    monkeypatch.setattr(pipeline, "_steps_per_pass", 30)
+    questions = ["What explains the opposing friction responses?", "How does humidity affect measurements of steel friction?",
+                 "Does sample thickness alter the magnitude of the loading effect?"]
+
+    def generate(ids, mode):
+        fake = FakeClient({"candidates": [proposal(research_question=question) for question in questions]})
+        gaps, _ = GapService(service.db, stages.settings, fake).generate(ids, mode)
+        return StageResult("completed", {"gap_ids": [gap.gap_id for gap in gaps]})
+
+    requested = []
+
+    def critique(payload):
+        question = payload["research_question"]
+        requested.append(question)
+        if question == questions[1]:
+            if outcome == "oversized":
+                raise LLMRateLimitError("Private text", origin="local_preflight", request_too_large=True)
+            if requested.count(question) == 1 or outcome == "exhausted":
+                raise LLMRateLimitError("Private text", origin="local_preflight", retry_after=13)
+        verdict = "requires_revision" if question == questions[2] else "insufficient_evidence"
+        return response_for(payload, verdict)
+
+    client = TestClient(app)
+    transport = CriticClient(critique)
+    monkeypatch.setattr(stages, "generate_comparison", generate)
+    monkeypatch.setattr(stages, "critic", lambda *args, **kwargs: PipelineStages.critic(stages, *args, **kwargs))
+    monkeypatch.setattr(stage_module, "CriticService", lambda *args, **kwargs:
+                        CriticService(service.db, stages.settings, transport, stages.search))
+    stages.embedder = stages.search
+    run_id = client.post("/api/analysis", json={"paper_ids": ["paper-a", "paper-b"]}).json()["run_id"]
+    progress = client.get(f"/api/analysis/{run_id}").json()
+    by_stage = {stage["stage"]: stage for stage in progress["stages"]}
+    outcomes = by_stage["devils_advocate"]["units"]
+    first_id = outcomes[0]["details"]["assessment_id"]
+    previous_id = outcomes[1]["details"]["assessment_id"]
+    first_response = client.get(f"/api/analysis/{run_id}/results").json()["candidates"]
+    assert len(first_response) == 3
+    if outcome == "oversized":
+        assert progress["status"] == "partial" and not progress["can_continue"]
+        assert outcomes[1]["reason"] == "critic_token_budget" and outcomes[2]["status"] == "completed"
+        assert requested == questions
+        return
+
+    assert progress["status"] == "paused" and progress["retry_after_seconds"] > 0
+    assert outcomes[1]["status"] == "deferred" and requested == questions[:2]
+    assert client.post(f"/api/analysis/{run_id}/continue").status_code == 429
+    if outcome == "legacy":
+        # Preserve the shape of a saved run made before optional quota continuation.
+        snapshots = progress["stages"]
+        outcomes[1]["status"] = "failed"
+        pending = next(row for row in first_response if row["gap"]["research_question"] == questions[2])
+        outcomes.append({"key": pending["gap"]["gap_id"], "status": "skipped", "reason": "earlier_quota_limit", "details": {}})
+        by_stage["feasibility"]["status"] = "partial"
+        by_stage["feasibility"]["units"][1].update(status="failed", reason="provider_json_validate_failed", details={})
+        by_stage["devils_advocate"]["status"] = "partial"
+        by_stage["ranking"].update(status="completed", units=[{"key": "ranking", "status": "completed", "details": {"ranked_count": 3}}])
+        service.runs.update_one({"_id": run_id}, {"$set": {"status": "partial", "reason": "some_stages_incomplete", "stages": snapshots},
+                                                    "$unset": {"assessment_recovery_initialized": "", "retry_at": ""}})
+        assert client.get(f"/api/analysis/{run_id}").json()["can_continue"]
+    else:
+        service.runs.update_one({"_id": run_id}, {"$unset": {"retry_at": ""}})
+
+    assert client.post(f"/api/analysis/{run_id}/continue").status_code == 202
+    latest = client.get(f"/api/analysis/{run_id}/results").json()
+    outcome_units = next(stage["units"] for stage in latest["run"]["stages"] if stage["stage"] == "devils_advocate")
+    if outcome == "legacy":
+        feasibility_units = next(stage["units"] for stage in latest["run"]["stages"] if stage["stage"] == "feasibility")
+        assert all(unit["status"] == "completed" for unit in feasibility_units)
+        assert next(unit for unit in feasibility_units if unit["key"] == outcomes[1]["key"])["details"]["reused"]
+    assert outcome_units[0]["details"]["assessment_id"] == first_id
+    assert outcome_units[1]["reason"] == ("assessment_quota_retry_exhausted" if outcome == "exhausted" else None)
+    assert outcome_units[2]["status"] == "completed"
+    assert service.db.devils_advocate_assessments.find_one({"_id": previous_id})["status"] == "failed"
+    assert service.db.devils_advocate_assessments.count_documents({"reevaluated_from": previous_id}) == 1
+    assert client.post(f"/api/analysis/{run_id}/continue").status_code == 409
+    assert requested == [questions[0], questions[1], questions[1], questions[2]]
+    assert {row["gap"]["gap_id"] for row in first_response} == {row["gap"]["gap_id"] for row in latest["candidates"]}
+    for row in latest["candidates"]:
+        if row["gap"]["research_question"] == questions[2]:
+            original = next(prior for prior in first_response if prior["gap"]["gap_id"] == row["gap"]["gap_id"])
+            assert row["critic"]["current"] and row["ranking"]["assessed_weight"] > original["ranking"]["assessed_weight"]
+    if outcome == "exhausted":
+        # A separate, explicit retry can succeed after this terminal quota outcome.
+        previous_id = outcome_units[1]["details"]["assessment_id"]
+        gap_id = outcome_units[1]["key"]
+        transport.result = lambda pack: response_for(pack, "requires_revision")
+        critic = CriticService(service.db, stages.settings, transport, stages.search)
+        standalone, _ = critic.assess(gap_id, "genuine", reevaluate_from=previous_id)
+        assert standalone.current
+        dispatch_count = len(transport.calls)
+        path = f"/api/analysis/{run_id}/continue"
+        assert client.post(path, params={"critic_assessment_id": previous_id}).status_code == 409
+        for _ in range(2):
+            applied = client.post(path, params={"critic_assessment_id": standalone.assessment_id})
+            assert applied.status_code == 202 and applied.json()["status"] == "completed"
+        assert len(transport.calls) == dispatch_count
+        reranked = client.get(f"/api/analysis/{run_id}/results").json()["candidates"]
+        assert {item["gap"]["gap_id"] for item in reranked} == {item["gap"]["gap_id"] for item in latest["candidates"]}
+        repaired = next(item for item in reranked if item["gap"]["gap_id"] == gap_id)
+        assert repaired["ranking"]["critic_assessment_id"] == standalone.assessment_id
 
 
 def test_interrupted_lease_preserves_completed_steps_and_empty_results(setup, monkeypatch):

@@ -198,7 +198,7 @@ def test_limitation_uses_multiple_trusted_claims_and_context_without_inventing_f
 
     def cite_raw_context(payload):
         result = response_for(payload, "insufficient_evidence")
-        raw = next(item["reference"] for item in payload["evidence"] if item["kind"] == "source_context")
+        raw = next(iter(payload["qualifier_passages"]))
         result["issues"][0]["refs"] = [raw]
         return result
 
@@ -346,7 +346,7 @@ def test_token_packing_omits_retrieved_claims_and_keeps_original_qualifiers(setu
     assert [item for item in result.evidence if item.origin == "original"] == original
     payload = json.loads(client.calls[0][0][1]["content"])
     assert payload["original_premises"].keys() == result.original_premises.keys()
-    assert any(qualifier in item["quote"] for item in payload["evidence"] if item["kind"] == "source_context")
+    assert any(qualifier in item["quote"] for item in payload["qualifier_passages"].values())
     sizing = evaluator.request_size(service.transport, result.original_premises, payload)
     assert sizing["estimated_total_tokens"] <= sizing["safe_token_budget"] == 7200
 
@@ -818,8 +818,8 @@ def test_context_retains_essential_qualifier_and_compact_feasibility_under_press
     client = CriticClient(lambda payload: response_for(payload, "insufficient_evidence"))
     result, _ = CriticService(db, settings, client, search).assess(gap.gap_id, "genuine")
     payload = json.loads(client.calls[0][0][1]["content"])
-    assert _payload_size(payload) <= settings.critic_max_context_bytes
-    assert any(qualifier in item["quote"] for item in payload["evidence"] if item["kind"] == "source_context")
+    assert len(client.calls[0][0][1]["content"].encode("utf-8")) <= settings.critic_max_context_bytes
+    assert any(qualifier in item["quote"] for item in payload["qualifier_passages"].values())
     assert any(isinstance(text, dict) for text in payload["original_premises"].values())
     assert payload["feasibility"]["unknown_requirements"] == resource_detail["unknown_requirements"]
     assert result.feasibility_assessment_id == saved.assessment_id
@@ -1038,7 +1038,9 @@ def test_failed_successor_preserves_historical_result(setup, version):
 
     def invalid(payload):
         output = response_for(payload)
-        output["premises"]["P1"]["refs"] = ["private-alias"]
+        paper_alias = payload["evidence"][0]["paper_id"]
+        output["premises"]["P1"]["refs"] = ["private-alias", paper_alias]
+        output["sources"].append({"reference": paper_alias, "role": "unclear"})
         output["sources"].append({"reference": "private-source", "role": "unclear"})
         return output
 
@@ -1048,7 +1050,13 @@ def test_failed_successor_preserves_historical_result(setup, version):
     assert failed.diagnostics.output_field == "premises.P1.refs"
     assert failed.diagnostics.violation_count == 3
     assert {entry.rule for entry in failed.diagnostics.violations} == {"source_attribution", "invalid_evidence_reference"}
-    assert "private-alias" not in repr(collection.find_one({"_id": failed.assessment_id}))
+    stored = collection.find_one({"_id": failed.assessment_id})
+    for entry in stored["diagnostics"]["violations"]:
+        if entry["rule"] == "invalid_evidence_reference":
+            assert entry["unexpected_aliases"][0]["alias"] == "D1"
+            assert entry["unexpected_aliases"][0]["kind"] == "paper_alias"
+            assert entry["unreported_reference_count"] == 1
+    assert "private-alias" not in repr(stored) and "private-source" not in repr(stored)
     before = service.get(legacy_id, "genuine")
     assert before.status == "stale" and before.failure_reason == "stale_evidence"
     assert before.result == initial.result and before.contract_details == details

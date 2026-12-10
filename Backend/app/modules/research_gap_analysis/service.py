@@ -5,13 +5,14 @@ import unicodedata
 
 from pymongo.errors import DuplicateKeyError
 
-from app.modules.claim_extraction.llm_client import QwenClaimClient, strict_response_format, structured_payload
+from app.modules.claim_extraction.llm_client import QwenClaimClient, strict_response_format
 from app.modules.contradiction_detection.repository import _digest
+from app.modules.research_gap_analysis.budget import pack_generation_context
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, select_evidence
 from app.modules.research_gap_analysis.jobs import acquire, failure_reason, finish
 from app.modules.research_gap_analysis import limitation
 from app.modules.research_gap_analysis.llm import (DuplicateCandidates, SCIENTIFIC_GROUNDING, ScientificValidationError,
-                                                   generation_parameters, structured, structured_messages)
+    generation_request, generation_token_budget, structured, structured_messages)
 from app.schemas.research_gaps import ClaimReference, GapRecord, ProposedGaps, ProposedLimitationGaps
 
 logger = logging.getLogger("uvicorn.error").getChild("research_gaps")
@@ -134,20 +135,21 @@ class GapService:
         else:
             raise EvidenceUnavailable("Select evidence for exactly one discovery pathway.", "invalid_evidence_selection")
         is_limitation = discovery_pathway == "limitation"
+        response_format = strict_response_format(schema, task)
         try:
             payload, refs, fingerprint = selector(self.db, self.settings, evidence_ids, mode, for_generation=True)
+            packed, supplied = pack_generation_context(self.settings, instructions, payload, refs, response_format,
+                                                       generation_token_budget(self.settings))
         except EvidenceUnavailable as error:
             logger.info("Gap generation stage=evidence_selection outcome=%s pathway=%s selected=%d mode=%s",
                         error.reason, discovery_pathway, len(evidence_ids), mode)
             raise
         # Cache by provider input. Evidence fingerprints remain independent of generation settings.
-        wire = structured_payload(messages=structured_messages(instructions, payload),
-                                  response_format=strict_response_format(schema, task),
-                                  **generation_parameters(self.settings))
+        wire = generation_request(self.settings, structured_messages(instructions, packed), response_format)
         key = "gapgen:" + _digest([prompt_version, wire])
-        comparisons = payload.get("comparisons", [])
+        comparisons = packed.get("comparisons", [])
         sources = [source for comparison in comparisons for source in comparison["sources"]]
-        context_count = (len(payload["source_passages"]) if is_limitation else
+        context_count = (len(packed["source_passages"]) if is_limitation else
                          sum(len(source.get("verification_context", {}).get("passages", [])) for source in sources))
         selected_claims = sorted(claim_refs or [], key=lambda ref: (ref.paper_id, ref.claim_id))
         job_fields = {
@@ -174,9 +176,9 @@ class GapService:
         try:
             logger.info("Gap generation stage=provider pathway=%s mode=%s selected=%d claim_refs=%d context_passages=%d run=%s",
                         discovery_pathway, mode, len(evidence_ids), job_fields["claim_reference_count"], context_count, key)
-            result = structured(self.client, self.settings, schema, task, instructions, payload,
-                                lambda parsed: validator(payload, refs, parsed, self.settings.gap_max_candidates),
-                                generation=True, comparison_generation=not is_limitation)
+            result = structured(self.client, self.settings, schema, task, instructions, packed,
+                                lambda parsed: validator(payload, supplied, parsed, self.settings.gap_max_candidates),
+                                generation=True, comparison_generation=not is_limitation, response_format=response_format)
             try:
                 _, _, now_fingerprint = selector(self.db, self.settings, evidence_ids, mode)
             except EvidenceUnavailable as error:
@@ -188,9 +190,9 @@ class GapService:
             now = datetime.now(timezone.utc)
             rows = []
             for proposed in result.candidates:
-                data = _limitation_fields(proposed, refs) if is_limitation else proposed.model_dump(mode="json")
+                data = _limitation_fields(proposed, supplied) if is_limitation else proposed.model_dump(mode="json")
                 used = list(dict.fromkeys(data["supporting_refs"] + data["qualifying_refs"]))
-                evidence = [refs[r] for r in used]
+                evidence = [supplied[r] for r in used]
                 gap_id = "gap:" + _digest([key, _normalize(data["research_question"])])
                 record = GapRecord(**data, gap_id=gap_id, evidence=evidence, comparison_ids=job_fields["comparison_ids"],
                     discovery_pathway=discovery_pathway, claim_refs=selected_claims if is_limitation else None,

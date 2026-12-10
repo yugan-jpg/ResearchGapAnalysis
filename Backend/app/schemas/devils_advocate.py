@@ -95,6 +95,7 @@ class RetrievalCoverage(BaseModel):
     eligible_claims_by_paper: dict[str, int] = Field(default_factory=dict)
     selected_claims_by_paper: dict[str, int] = Field(default_factory=dict)
     omissions: dict[Literal["duplicate_claims", "retrieved_claim_limit", "retrieved_context_budget",
+                            "retrieved_surrounding_budget",
                             "required_original_context_budget", "feasibility_context_budget",
                             "feasibility_detail_budget"], int] = Field(default_factory=dict)
     stage_ms: dict[RetrievalStage, int] = Field(default_factory=dict)
@@ -288,6 +289,16 @@ CriticRule = Literal[
 CriticStructuralFailure = Literal["duplicate_key", "invalid_json", "missing", "extra", "enum", "type", "bounds",
                                  "provider_schema", "provider_envelope", "truncated"]
 MAX_CRITIC_VIOLATIONS = 12
+MAX_DIAGNOSTIC_ALIASES = 4
+DIAGNOSTIC_ALIAS_PATTERN = r"(?:[Cc][1-9][0-9]?[LRlr]|[LlRrSsXxDdPp][1-9][0-9]?)"
+
+
+class CriticUnexpectedAlias(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    alias: Annotated[str, StringConstraints(max_length=4, pattern=f"^{DIAGNOSTIC_ALIAS_PATTERN}$")]
+    kind: Literal["qualifier_passage", "shared_excerpt", "paper_alias", "premise_id", "case_variant", "unissued_alias"]
+    position: int = Field(ge=0, lt=40)
 
 
 class CriticViolation(BaseModel):
@@ -295,6 +306,8 @@ class CriticViolation(BaseModel):
     field: str
     missing_aliases: list[str] = Field(default_factory=list, max_length=40)
     unexpected_reference_count: int | None = None
+    unexpected_aliases: list[CriticUnexpectedAlias] = Field(default_factory=list, max_length=MAX_DIAGNOSTIC_ALIASES)
+    unreported_reference_count: int | None = Field(default=None, ge=0)
     duplicate_positions: list[int] = Field(default_factory=list, max_length=16)
     missing_premise_ids: list[str] = Field(default_factory=list, max_length=32)
     duplicate_premise_ids: list[str] = Field(default_factory=list, max_length=32)

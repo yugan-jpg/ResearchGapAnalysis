@@ -1,4 +1,5 @@
 """Assess candidate practicality without asserting resource availability."""
+from app.modules.claim_extraction.errors import LLMRateLimitError
 from app.modules.claim_extraction.llm_client import QwenClaimClient
 from app.modules.contradiction_detection.repository import _digest
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable
@@ -22,7 +23,7 @@ needed or what must be checked. State the actual unknowns explicitly; never inve
 Choose conditionally_feasible when feasibility depends on conditions, low_feasibility for substantive
 barriers, or insufficient_information when essential information is missing. Suggested methods and
 requirements are preliminary proposals. Feasibility does not establish validity or novelty.
-Return only the required JSON."""
+Return the required fields directly at the root of one JSON object without a wrapper."""
 
 
 def candidate_fingerprint(gap):
@@ -75,7 +76,8 @@ class FeasibilityService:
             payload = gap.identity_payload(exclude={"created_at", "updated_at", "current"})
             result = structured(self.client, self.settings, FeasibilityModelOutput, "preliminary_feasibility",
                                 INSTRUCTIONS, payload, lambda parsed: _validate(parsed, references),
-                                assessment_timeout_seconds=FEASIBILITY_TIMEOUT_SECONDS)
+                                assessment_timeout_seconds=FEASIBILITY_TIMEOUT_SECONDS, json_mode=True,
+                                max_assessment_attempts=2)
             current = self.gaps.get(gap_id, mode)
             if not current or not current.current or candidate_fingerprint(current) != fingerprint:
                 raise EvidenceUnavailable("Candidate evidence changed during assessment.")
@@ -83,6 +85,12 @@ class FeasibilityService:
                             {"status": "completed", "result": result.model_dump(mode="python"),
                              "result_fingerprint": _digest(result.model_dump(mode="json")), "failure_reason": None})
             return Assessment.model_validate(stored), False
+        except LLMRateLimitError as error:
+            if error.request_too_large:
+                finish(self.db.feasibility_assessments, job, {"status": "failed", "failure_reason": "feasibility_token_budget"})
+                raise EvidenceUnavailable("The feasibility request exceeds the safe token budget.", "feasibility_token_budget") from error
+            finish(self.db.feasibility_assessments, job, {"status": "failed", "failure_reason": "rate_limited"})
+            raise
         except Exception as error:
             finish(self.db.feasibility_assessments, job, {"status": "failed", "failure_reason": failure_reason(error)})
             raise

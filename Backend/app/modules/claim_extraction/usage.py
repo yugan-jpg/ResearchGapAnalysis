@@ -54,9 +54,16 @@ def parse_retry_after(value: str | None) -> float | None:
 class QuotaPreflightError(ValueError):
     """A quota rejection before any provider request, with optional token headroom."""
 
-    def __init__(self, message: str, headroom: int | None):
+    def __init__(self, message: str, headroom: int | None, *, request_too_large=False, retry_after=None):
         super().__init__(message)
         self.headroom = headroom
+        self.request_too_large = request_too_large
+        self.retry_after = retry_after
+
+
+def _token_limit(model, settings, provider_limit=None):
+    configured = settings.verifier_tokens_per_minute if model == settings.verifier_model_name else settings.llm_tokens_per_minute
+    return min(configured or provider_limit, provider_limit) if provider_limit else configured
 
 
 def _token_headroom(state, limit, fraction, now):
@@ -84,6 +91,12 @@ class UsageMonitor:
         """Read the cumulative total while the caller owns this provider/model slot."""
         return self._state.get((provider, model), {}).get("reported_tokens")
 
+    def safe_token_budget(self, model, settings, *, provider):
+        """Read the fresh-window budget for a bounded request, regardless of current usage."""
+        provider_limit = self._state.get((provider, model), {}).get("token_limit")
+        limit = _token_limit(model, settings, provider_limit)
+        return math.floor(limit * settings.groq_rate_safety_fraction) if limit else None
+
     @contextmanager
     def _model_lock(self, key, deadline):
         with self._guard:
@@ -102,15 +115,12 @@ class UsageMonitor:
         key = (provider, model)
         with self._model_lock(key, deadline):
             state = self._state.setdefault(key, {"events": deque(), "requests": 0, "reported_tokens": 0, "estimated_tokens": 0})
-            is_verifier = model == settings.verifier_model_name
-            limit = settings.verifier_tokens_per_minute if is_verifier else settings.llm_tokens_per_minute
-            if deadline is not None and (provider_limit := state.get("token_limit")):
-                limit = min(limit or provider_limit, provider_limit)
-            rpm = settings.verifier_requests_per_minute if is_verifier else settings.llm_requests_per_minute
+            limit = _token_limit(model, settings, state.get("token_limit") if deadline is not None else None)
+            rpm = settings.verifier_requests_per_minute if model == settings.verifier_model_name else settings.llm_requests_per_minute
             fraction = settings.groq_rate_safety_fraction
             if limit and estimated_tokens > limit * fraction:
                 raise QuotaPreflightError("Estimated request exceeds the safe per-minute token budget.",
-                                          _token_headroom(state, limit, fraction, self.clock()))
+                                          _token_headroom(state, limit, fraction, self.clock()), request_too_large=True)
             waited = 0.0
             while True:
                 now = self.clock()
@@ -137,10 +147,10 @@ class UsageMonitor:
                 delay = max(delays)
                 if waited + delay > settings.groq_max_throttle_wait_seconds:
                     raise QuotaPreflightError("Provider quota reset exceeds configured maximum throttle wait.",
-                                              _token_headroom(state, limit, fraction, now))
+                                              _token_headroom(state, limit, fraction, now), retry_after=delay)
                 if deadline is not None and now + delay >= deadline:
                     raise QuotaPreflightError("Provider quota will not reset within the generation deadline.",
-                                              _token_headroom(state, limit, fraction, now))
+                                              _token_headroom(state, limit, fraction, now), retry_after=delay)
                 logger.warning("Provider=%s model=%s throttling for %.1fs; local estimate=%s tokens",
                                provider, model, delay, estimated_tokens)
                 self.sleep(delay)

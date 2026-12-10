@@ -93,6 +93,10 @@ def request_token_estimate(payload, fallback_output_tokens):
     return input_estimate + payload.get("max_completion_tokens", payload.get("max_tokens", fallback_output_tokens))
 
 
+def safe_request_token_budget(settings, model):
+    return usage_monitor.safe_token_budget(model, settings, provider=quota_provider(settings.llm_api_url))
+
+
 def _attempt_usage(usage, estimate, reserved, remaining, cumulative):
     usage = usage if isinstance(usage, dict) else {}
     counts = {}
@@ -298,7 +302,8 @@ class QwenClaimClient:
                 message = str(error)
                 if message not in _QUOTA_PREFLIGHT_MESSAGES:
                     message = "The local provider quota check blocked the request."
-                raise attempts.failure(LLMRateLimitError(message, origin="local_preflight", headroom=error.headroom),
+                raise attempts.failure(LLMRateLimitError(message, origin="local_preflight", headroom=error.headroom,
+                                       retry_after=error.retry_after, request_too_large=error.request_too_large),
                                        "local_quota_preflight") from error
             except ValueError as error:
                 raise attempts.failure(LLMRateLimitError("The local provider request could not be prepared or processed."),

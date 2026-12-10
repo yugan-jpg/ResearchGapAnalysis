@@ -1,12 +1,14 @@
 """Resolve V4 scientific judgments against server-owned evidence and derive the verdict."""
 
 import json
+import re
 
 from pydantic import ValidationError
 
 from app.modules.research_gap_analysis.llm import ScientificValidationError
 from app.schemas.devils_advocate import (
-    MAX_CRITIC_VIOLATIONS, CriticOutput, CriticResult, CriticV4Details, CriticViolation, PremiseAssessment,
+    DIAGNOSTIC_ALIAS_PATTERN, MAX_CRITIC_VIOLATIONS, MAX_DIAGNOSTIC_ALIASES, CriticOutput, CriticResult,
+    CriticV4Details, CriticViolation, PremiseAssessment,
 )
 
 # A limitation can ground a scope judgment, but lacks the direct result required to refute it.
@@ -104,27 +106,45 @@ def _duplicates(refs):
     return [index for index, ref in enumerate(refs) if ref in refs[:index]]
 
 
-def _check_refs(issues, path, refs, trusted):
-    unknown = sum(ref not in trusted for ref in refs)
+def prompt_alias_kinds(payload):
+    """Identify context aliases actually shown on the wire, including untitled papers."""
+    rows = [*payload["evidence"], *payload.get("qualifier_passages", {}).values()]
+    return {**{item["paper_id"]: "paper_alias" for item in rows},
+            **{alias: "shared_excerpt" for alias in payload.get("source_excerpts", {})}}
+
+
+def _check_refs(issues, path, refs, trusted, context_aliases):
+    unexpected = [(index, ref) for index, ref in enumerate(refs) if ref not in trusted]
     duplicate = _duplicates(refs)
-    if unknown or duplicate:
-        issues.add("invalid_evidence_reference", path, unexpected_reference_count=unknown,
-                   duplicate_positions=duplicate[:16])
+    if unexpected or duplicate:
+        aliases = []
+        for position, ref in unexpected:
+            if not re.fullmatch(DIAGNOSTIC_ALIAS_PATTERN, ref):
+                continue
+            kind = context_aliases.get(ref)
+            if kind is None:
+                upper = ref.upper()
+                kind = "case_variant" if upper in trusted or upper in context_aliases else "unissued_alias"
+            aliases.append({"position": position, "alias": ref, "kind": kind})
+            if len(aliases) >= MAX_DIAGNOSTIC_ALIASES:
+                break
+        issues.add("invalid_evidence_reference", path, unexpected_reference_count=len(unexpected), unexpected_aliases=aliases,
+                   unreported_reference_count=len(unexpected) - len(aliases), duplicate_positions=duplicate[:16])
 
 
-def _check_sources(output, trusted, issues):
+def _check_sources(output, trusted, context_aliases, issues):
     cited = set()
     for index, issue in enumerate(output.issues):
-        _check_refs(issues, f"issues.{index}.refs", issue.refs, trusted)
+        _check_refs(issues, f"issues.{index}.refs", issue.refs, trusted, context_aliases)
         cited.update(issue.refs)
     for key, premise in output.premises.items():
-        _check_refs(issues, f"premises.{key}.refs", premise.refs, trusted)
+        _check_refs(issues, f"premises.{key}.refs", premise.refs, trusted, context_aliases)
         cited.update(premise.refs)
     if output.methodology is not None:
-        _check_refs(issues, "methodology.refs", output.methodology.refs, trusted)
+        _check_refs(issues, "methodology.refs", output.methodology.refs, trusted, context_aliases)
         cited.update(output.methodology.refs)
     declared = [source.reference for source in output.sources]
-    _check_refs(issues, "sources", declared, trusted)
+    _check_refs(issues, "sources", declared, trusted, context_aliases)
     if set(declared) != cited:
         issues.add("source_attribution", "sources", missing_aliases=sorted((cited & trusted) - set(declared)),
                    unexpected_reference_count=len(set(declared) - cited))
@@ -277,12 +297,14 @@ def _novelty(output, coverage):
 
 
 def resolve(output, evidence, premises, coverage, *, premise_sources, qualifier_refs, publication_groups,
-            design_sources):
+            design_sources, prompt_aliases=None):
     """Validate exact aliases, scope and coherence before constructing a scientific result."""
     issues = _Issues()
     _check_premises(output, premises, issues)
     trusted = {item.reference for item in evidence if item.kind == "trusted_claim"}
-    roles = _check_sources(output, trusted, issues)
+    context_aliases = {**(prompt_aliases or {}), **{key: "premise_id" for key in premises},
+                       **{item.reference: "qualifier_passage" for item in evidence if item.kind == "source_context"}}
+    roles = _check_sources(output, trusted, context_aliases, issues)
     _check_judgments(output, roles, design_sources, issues)
     material = {key: premise for key, premise in output.premises.items() if premise.material}
     support = {ref for ref, role in roles.items() if role in SUPPORT_ROLES}

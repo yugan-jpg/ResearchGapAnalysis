@@ -70,10 +70,12 @@ def progress(run_id: Identifier):
 
 
 @router.post("/{run_id}/continue", status_code=202, response_model=AnalysisProgress)
-def resume(run_id: Identifier, tasks: BackgroundTasks):
-    """Continue the saved run with one more bounded pass."""
+def resume(run_id: Identifier, tasks: BackgroundTasks, critic_assessment_id: Identifier | None = None):
+    """Continue one bounded pass or attach a completed standalone critic revision."""
     with _errors():
         service = _service()
+        if critic_assessment_id is not None:
+            return service.apply_critic_assessment(run_id, critic_assessment_id)
         progress = service.continuation(run_id)
     tasks.add_task(service.execute, run_id)
     return progress

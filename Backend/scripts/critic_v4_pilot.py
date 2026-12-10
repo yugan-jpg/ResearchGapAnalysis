@@ -74,7 +74,7 @@ def main(argv=None):
         resolved = contract.resolve(
             output, evidence, premises, coverage, premise_sources=premise_sources, qualifier_refs=qualifiers,
             publication_groups=[[paper] for paper in sorted({item.paper_id for item in evidence})],
-            design_sources=_design_sources(payload),
+            design_sources=_design_sources(payload), prompt_aliases=contract.prompt_alias_kinds(payload),
         )
 
     def record_validation(rule, location):
@@ -83,6 +83,10 @@ def main(argv=None):
     def record_contract(error):
         if isinstance(error, contract.CriticValidationError):
             diagnostics["structural_failure"] = error.subtype
+            reference_violations = [entry.model_dump(mode="json") for entry in error.entries
+                                    if entry.rule == "invalid_evidence_reference"]
+            if reference_violations:
+                diagnostics["violations"] = reference_violations
 
     def parse_response(raw):
         if args.show_synthetic_output:
@@ -94,7 +98,7 @@ def main(argv=None):
         structured(
             QwenClaimClient(settings), settings, CriticOutput, "gap_critique", instructions, payload, validate,
             assessment_timeout_seconds=settings.llm_timeout_seconds, assessment_name="synthetic critic pilot",
-            json_mode=json_mode, response_format=response_format,
+            json_mode=json_mode, response_format=response_format, compact_payload=True,
             json_contract=evaluator.json_contract(response_format) if json_mode else None,
             parse_response=parse_response,
             on_validation_failure=record_validation, on_contract_failure=record_contract,

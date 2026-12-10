@@ -13,7 +13,8 @@ from app.core.config import Settings
 from app.modules.claim_extraction.llm_client import QwenClaimClient
 from app.modules.devils_advocate import contract, evaluator
 from app.modules.devils_advocate.context import bounded_payload
-from app.schemas.devils_advocate import CriticOutput, EvidenceItem, MAX_CRITIC_VIOLATIONS, RetrievalCoverage
+from app.modules.devils_advocate.retrieval import claim_window
+from app.schemas.devils_advocate import CriticOutput, CriticViolation, EvidenceItem, MAX_CRITIC_VIOLATIONS, RetrievalCoverage
 from app.schemas.research_gaps import GapCategory
 from scripts import critic_v4_pilot
 from test_devils_advocate import issue, response_for
@@ -107,6 +108,7 @@ def resolve(pack, data=None, *, anchors=None, search=None):
         premise_sources=links, qualifier_refs=qualifiers,
         publication_groups=[[item.paper_id] for item in evidence if item.kind == "trusted_claim"],
         design_sources=anchors if anchors is not None else {"research_question": payload["research_question"]},
+        prompt_aliases=contract.prompt_alias_kinds(payload),
     )
 
 
@@ -131,6 +133,172 @@ def test_predeclared_scientific_controls(verdict, novelty):
         assert result.recommended_revisions == [details.issues[0].action]
     else:
         assert result.premises[0].status == "unresolved" and details.issues[0].action
+
+
+@pytest.mark.parametrize("case,question,premise,quote,qualifier,role,rationale,action", [
+    ("survey_bias", "How much sampling bias did the difference between surveys establish?",
+     "The statistically significant difference establishes sampling bias.",
+     "The two surveys reported a statistically significant difference in the measured rate.",
+     "The sampling designs changed across years. A real temporal change could also explain the difference.",
+     "primary_observational", "A significant difference cannot distinguish sampling bias from real temporal change.",
+     "Compare time periods in harmonized sampling frames or estimate both effects in a sensitivity analysis."),
+    ("observation_window", "What additional post-intervention observations are needed to identify the change?",
+     "The main limitation is insufficient post-intervention observations.",
+     "The study collected four years of follow-up measurements.",
+     "Only one baseline period was available before the intervention.",
+     "study_methods", "The documented short interval was before intervention. The supplied evidence does not establish inadequate follow-up.",
+     "Reframe the question around the length and reliability of the pre-intervention observations."),
+    ("unchanged_policy", "How did the same treatment policy change affect the comparison region?",
+     "The comparison region implemented the treatment policy change.",
+     "The study compared treatment outcomes across two jurisdictions.",
+     "The comparison region retained its existing policy throughout the study.",
+     "study_methods", "The proposed comparison assumes an exposure that the qualifying passage says did not occur in that region.",
+     "Treat the unchanged jurisdiction as a comparison setting or identify a documented intervention."),
+    ("segmented_model", "Would separating external disruption from treatment policy effects fill the omitted analysis?",
+     "The study did not attempt to separate disruption and policy effects.",
+     "The investigators estimated segmented regressions with separate breakpoints.",
+     "The breakpoints were included to distinguish the disruption from the treatment policy change.",
+     "study_methods", "The reported method already attempted separation. Its intended purpose does not establish successful identification.",
+     "Assess model identification and sensitivity to the breakpoints before proposing a distinct analysis."),
+])
+def test_scientific_objections_preserve_alternatives_scope_and_qualifiers(case, question, premise, quote, qualifier, role,
+                                                                       rationale, action):
+    evidence = [source("L1", "synthetic-study", quote),
+                source("S1", "synthetic-study", qualifier, kind="source_context")]
+    premises, links, qualifiers = {"P1": premise}, {"P1": ["L1"]}, {"L1": ["S1"]}
+    data = {
+        "premises": {"P1": {"material": True, "status": "unresolved", "rationale": rationale, "refs": ["L1"]}},
+        "sources": [{"reference": "L1", "role": role}],
+        "judgment": {"sufficiency": "uncertain", "significance": "unresolved",
+                     "reviewed_no_direct_match": False, "rationale": rationale},
+    }
+    if case == "survey_bias":
+        data["issues"] = [issue("blocker", "unresolved", rationale, "L1", premise="P1", action=action)]
+        expected = "insufficient_evidence"
+    else:
+        data["issues"] = [issue("design", "repairable", rationale, "L1", premise="P1", action=action,
+                                design={"anchor": "research_question", "excerpt": question,
+                                        "requirement": "The question must match the documented setting and reported methods."})]
+        expected = "requires_revision"
+    gap = SimpleNamespace(provenance_mode="synthetic", discovery_pathway="limitation", research_question=question,
+                          unresolved_question=question, scope_limitations=[],
+                          primary_category=GapCategory.methodological, limitation_analysis=None)
+    prepared = SimpleNamespace(gap=gap, evidence=evidence, premises=premises, premise_sources=links,
+                               qualifier_refs=qualifiers, feasibility=None)
+    payload, packed, search, _ = bounded_payload(prepared, SimpleNamespace(context_bytes=16000), [], coverage(included=1))
+    assert payload["evidence"][0]["quote"] == quote and payload["qualifier_passages"]["S1"]["quote"] == qualifier
+    assert payload["evidence"][0]["qualifier_refs"] == ["S1"] and "unresolved_question" not in payload
+    pack = (payload, packed, search, premises, links, qualifiers, data)
+    result, details = resolve(pack)
+    assert result.verdict == expected and result.premises[0].status == "unresolved"
+    assert details.qualifier_refs == qualifiers and details.issues[0].action == action
+    data["issues"][0]["refs"] = ["S1"]
+    with pytest.raises(contract.CriticValidationError, match="invalid_evidence_reference"):
+        resolve(pack)
+
+
+def test_overlapping_windows_share_exact_source_text_and_preserve_publication_links():
+    first = "The 2020 survey included only rural sites."
+    second = "The 2022 survey also included urban sites."
+    text = " ".join(["Observations came from separate field teams." * 5, first,
+                     "The later team retained the original observation protocol.", second,
+                     "The estimates may also reflect temporal changes." * 5])
+    original = source("L1", "draft-record", first, surrounding_text=claim_window(text, first)[2])
+    neighbor = source("R1", "draft-record", second, origin="retrieved", surrounding_text=claim_window(text, second)[2])
+    revision = source("L2", "published-record", "Both runs used equivalent instruments.")
+    question = "How did expanded coverage affect estimates over time?"
+    gap = SimpleNamespace(provenance_mode="synthetic", discovery_pathway="limitation", research_question=question,
+                          unresolved_question=question, scope_limitations=[],
+                          primary_category=GapCategory.methodological, limitation_analysis=None)
+    prepared = SimpleNamespace(gap=gap, evidence=[original, revision], premises={"P1": first},
+                               premise_sources={"P1": ["L1"]}, qualifier_refs={}, feasibility=None)
+    payload, included, search, _ = bounded_payload(
+        prepared, SimpleNamespace(context_bytes=16000), [neighbor], coverage(included=0),
+        source_texts={(original.paper_id, original.chunk_id, original.page_number): text},
+        publications=[[original.paper_id, revision.paper_id]],
+    )
+    rows = {row["reference"]: row for row in payload["evidence"]}
+    context = payload["source_excerpts"][rows["L1"]["context_ref"]]
+    assert context in text and first in context and second in context
+    assert rows["R1"]["context_ref"] == rows["L1"]["context_ref"]
+    assert all("surrounding_text" not in rows[ref] for ref in ("L1", "R1"))
+    assert rows["L1"]["quote"] == first and rows["R1"]["quote"] == second
+    assert payload["publication_groups"] == [[rows["L1"]["paper_id"], rows["L2"]["paper_id"]]]
+    assert included == [original, revision, neighbor] and search.omissions == {}
+
+
+def test_token_pressure_keeps_exact_retrieved_claims_before_optional_surroundings():
+    payload, evidence, search, premises, links, qualifiers, _ = synthetic_control("supported")
+    gap = SimpleNamespace(provenance_mode="synthetic", discovery_pathway="limitation",
+                          research_question=payload["research_question"], unresolved_question=payload["research_question"],
+                          scope_limitations=[], primary_category=GapCategory.methodological, limitation_analysis=None)
+    prepared = SimpleNamespace(gap=gap, evidence=evidence[:3], premises=premises,
+                               premise_sources=links, qualifier_refs=qualifiers, feasibility=None)
+    retrieved = evidence[-1].model_copy(update={"surrounding_text": "Nearby discussion. " * 100 + "[quoted span]"})
+    packed, items, coverage_after, _ = bounded_payload(prepared, SimpleNamespace(context_bytes=2300), [retrieved],
+                                                       coverage(included=0))
+    assert packed is not None and items == [*prepared.evidence, retrieved]
+    assert {row["reference"]: row["quote"] for row in packed["evidence"]} == {
+        row.reference: row.quote for row in items if row.kind == "trusted_claim"
+    }
+    assert packed["evidence"][0]["qualifier_refs"] == ["S1"]
+    assert coverage_after.omissions == {"retrieved_surrounding_budget": 1}
+    assert coverage_after.status == "incomplete" and "critic_context_budget" in coverage_after.limitations
+
+
+@pytest.mark.parametrize(("alias", "kind"), [
+    ("D1", "paper_alias"), ("S1", "qualifier_passage"), ("X1", "shared_excerpt"),
+    ("P1", "premise_id"), ("R9", "unissued_alias"), ("r1", "case_variant"),
+    ("[R1]", None), ("private study text", None),
+])
+def test_repeated_invalid_alias_in_premise_and_sources_is_safely_diagnosed(alias, kind):
+    pack = synthetic_control("rejected")
+    payload, *_, output = pack
+    payload["source_excerpts"] = {"X1": "Example shared context."}
+    payload["evidence"][0]["context_ref"] = "X1"
+    output["premises"]["P1"]["refs"] = ["R1", alias]
+    output["sources"].append({"reference": alias, "role": "unclear"})
+    with pytest.raises(contract.CriticValidationError) as rejected:
+        resolve(pack)
+    errors = rejected.value.entries
+    assert [entry.field for entry in errors] == ["premises.P1.refs", "sources"]
+    for entry in errors:
+        assert entry.rule == "invalid_evidence_reference" and entry.unexpected_reference_count == 1
+        expected = [{"position": 1, "alias": alias, "kind": kind}] if kind else []
+        assert entry.model_dump(mode="json")["unexpected_aliases"] == expected
+        assert entry.unreported_reference_count == (0 if kind else 1)
+        if kind is None:
+            assert alias not in entry.model_dump_json()
+
+
+def test_alias_diagnostics_cap_and_historical_count_only_record():
+    pack = synthetic_control("rejected")
+    aliases = ["R11", "R12", "R13", "R14", "R15", "R16"]
+    output = pack[-1]
+    output["premises"]["P1"]["refs"] += aliases
+    output["sources"].extend({"reference": alias, "role": "unclear"} for alias in aliases)
+    with pytest.raises(contract.CriticValidationError) as rejected:
+        resolve(pack)
+    for entry in rejected.value.entries:
+        assert entry.unexpected_reference_count == 6
+        assert [item.alias for item in entry.unexpected_aliases] == aliases[:4]
+        assert entry.unreported_reference_count == 2
+    old = CriticViolation(rule="invalid_evidence_reference", field="sources", unexpected_reference_count=1)
+    assert old.unexpected_aliases == [] and old.unreported_reference_count is None
+
+
+def test_qualifier_and_unused_source_inventory_remain_invalid():
+    pack = synthetic_control("rejected")
+    payload, *_, output = pack
+    assert set(payload["qualifier_passages"]) == {"S1"}
+    assert {row["reference"] for row in payload["evidence"]} == {"L1", "L2", "R1"}
+    output["premises"]["P1"]["refs"].append("S1")
+    output["sources"].extend({"reference": ref, "role": "unclear"} for ref in ("S1", "L1", "L2"))
+    with pytest.raises(contract.CriticValidationError) as rejected:
+        resolve(pack)
+    premise_refs, sources, attribution = rejected.value.entries
+    assert premise_refs.unexpected_aliases[0].alias == sources.unexpected_aliases[0].alias == "S1"
+    assert attribution.rule == "source_attribution" and attribution.unexpected_reference_count == 2
 
 
 @pytest.mark.parametrize("role", ["review_summary", "background_literature", "study_limitation", "unclear"])
@@ -283,7 +451,8 @@ def test_scope_qualifiers_and_long_premises_are_kept_server_side():
     assert len(text) > 1200
     assert payload["original_premises"]["P1"] == {"text": text, "source_refs": ["L1", "L2"]}
     shown = {item["reference"]: item for item in payload["evidence"]}
-    assert set(shown) == {"L1", "L2", "S1"} and search.status == "incomplete"
+    assert set(shown) == {"L1", "L2"} and search.status == "incomplete"
+    assert payload["qualifier_passages"]["S1"]["quote"] == contextual.quote
     assert shown["L1"]["qualifier_refs"] == ["S1"] and "surrounding_text" not in shown["L1"]
     assert "qualifier_refs" not in shown["L2"] and shown["L2"]["surrounding_text"] == "[quoted span] Scope B."
     data = response_for(payload, "insufficient_evidence")
@@ -403,6 +572,7 @@ def test_pilot_can_display_only_the_selected_synthetic_message_before_validation
     assert len(calls) == 1
     messages = calls[0]["messages"]
     assert '"premises":{"P1"' in messages[0]["content"]
+    assert "Cite only evidence[].reference in refs" in messages[0]["content"]
     assert set(json.loads(messages[1]["content"])["original_premises"]) == {"P1"}
     streams = capsys.readouterr()
     report = json.loads(streams.out.splitlines()[-1])
@@ -411,6 +581,7 @@ def test_pilot_can_display_only_the_selected_synthetic_message_before_validation
         "structural_failure": "missing", "rule": "response_schema_rejected", "location": "premises",
     }
     assert report["attempts"][0]["input_tokens"] == 1374
+    assert report["attempts"][0]["estimated_input_tokens"] == json.loads(streams.out.splitlines()[0])["estimated_input_tokens"]
     assert key not in streams.out + streams.err and '"echo"' not in streams.out
     if show:
         assert json.loads(streams.err) == {"synthetic_model_content": raw.replace(key, "[redacted]")}

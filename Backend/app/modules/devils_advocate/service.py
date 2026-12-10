@@ -17,7 +17,7 @@ from app.modules.claim_extraction.selection import publication_groups
 from app.modules.claim_extraction.usage import quota_provider
 from app.modules.contradiction_detection.repository import _digest
 from app.modules.devils_advocate import contract, evaluator
-from app.modules.devils_advocate.context import bounded_payload
+from app.modules.devils_advocate.context import bounded_payload, shared_source_texts
 from app.modules.devils_advocate.repository import CriticRepository
 from app.modules.devils_advocate.retrieval import (
     claim_evidence, evidence_current, focused_queries, retrieval_config, retrieve, stage_time,
@@ -200,8 +200,12 @@ class CriticService:
         queries = focused_queries(prepared.gap, prepared.premises, self.config.max_queries)
         retrieved, coverage = retrieve(self.db, self.settings, self.config, prepared.gap.provenance_mode,
                                        queries, prepared.evidence, self.embedder)
-        with stage_time(coverage, "context_assembly"):
-            return bounded_payload(prepared, self.config, retrieved, coverage, transport=self.transport)
+        with stage_time(coverage, "context_assembly"), timeout(self.config.timeout_seconds):
+            evidence = [*prepared.evidence, *retrieved]
+            texts = shared_source_texts(self.db, evidence) if coverage.status != "failed" else {}
+            publications = self._publications(evidence) if len({item.paper_id for item in evidence}) > 1 else []
+            return bounded_payload(prepared, self.config, retrieved, coverage, transport=self.transport,
+                                   source_texts=texts, publications=publications)
 
     def diagnose_retrieval(self, gap_id, mode):
         """Read evidence and build the critic input without reserving or invoking a critic."""
@@ -326,6 +330,7 @@ class CriticService:
                 instructions, response_format = evaluator.request_contract(prepared.premises)
                 anchors = _design_sources(payload)
                 qualifiers = {item["reference"]: item["qualifier_refs"] for item in payload["evidence"] if item.get("qualifier_refs")}
+                prompt_aliases = contract.prompt_alias_kinds(payload)
 
                 resolved = None
 
@@ -333,12 +338,14 @@ class CriticService:
                     nonlocal resolved
                     resolved = contract.resolve(output, evidence, prepared.premises, coverage,
                                                 premise_sources=prepared.premise_sources, qualifier_refs=qualifiers,
-                                                publication_groups=publications, design_sources=anchors)
+                                                publication_groups=publications, design_sources=anchors,
+                                                prompt_aliases=prompt_aliases)
 
                 structured(
                     self.client, self.transport, CriticOutput, "gap_critique", instructions, payload, validate,
                     assessment_timeout_seconds=self.transport.llm_timeout_seconds,
                     assessment_name="devil's advocate assessment", json_mode=diagnostics.response_format == "json_object",
+                    compact_payload=True,
                     response_format=response_format, on_validation_failure=record_validation,
                     json_contract=evaluator.json_contract(response_format) if diagnostics.response_format == "json_object" else None,
                     parse_response=lambda raw: contract.parse_response(
@@ -368,7 +375,9 @@ class CriticService:
             if isinstance(error, LLMRateLimitError):
                 diagnostics.rate_limit_origin = error.origin
                 diagnostics.token_headroom = error.headroom
-                if error.retry_after is not None:
+                if error.request_too_large:
+                    values.update(status="incomplete", failure_reason="critic_token_budget")
+                elif error.retry_after is not None:
                     values["retry_after_seconds"] = ceil(error.retry_after)
         except Exception as error:
             diagnostics.failed_stage = stage

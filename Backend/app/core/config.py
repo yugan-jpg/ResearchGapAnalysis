@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     gap_generation_model_name: str | None = Field(default=None, min_length=1)
     gap_generation_reasoning_effort: Literal["none", "default", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     gap_generation_max_completion_tokens: int | None = Field(default=None, ge=1, le=16384)
+    gap_generation_max_request_tokens: int = Field(default=7200, ge=1)
     gap_generation_timeout_seconds: int = Field(default=180, ge=1, le=600)
     gap_dedup_related_threshold: float = Field(default=0.72, ge=0, le=1)
     gap_dedup_potential_threshold: float = Field(default=0.88, ge=0, le=1)
@@ -82,7 +83,7 @@ class Settings(BaseSettings):
     critic_model_name: str = Field(default="qwen/qwen3.8-27b", min_length=1, max_length=128)
     critic_response_format: Literal["json_object", "json_schema"] = "json_object"
     critic_completion_token_field: Literal["max_completion_tokens", "max_tokens"] = "max_completion_tokens"
-    critic_max_completion_tokens: int = Field(default=2048, ge=512, le=16384)
+    critic_max_completion_tokens: int = Field(default=3072, ge=512, le=16384)
     critic_timeout_seconds: int = Field(default=60, ge=1, le=180)
     critic_max_retries: int = Field(default=0, ge=0, le=2)
     critic_tokens_per_minute: int | None = Field(default=None, ge=0)

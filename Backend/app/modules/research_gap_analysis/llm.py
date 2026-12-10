@@ -8,7 +8,9 @@ from pydantic import ValidationError
 
 from app.modules.claim_extraction.errors import (ClaimResponseValidationError, LLMRateLimitError,
     LLMTimeoutError, LLMTransientProviderError)
-from app.modules.claim_extraction.llm_client import QwenClaimClient, strict_response_format
+from app.modules.claim_extraction.llm_client import (QwenClaimClient, request_token_estimate, safe_request_token_budget,
+    strict_response_format, structured_payload)
+from app.modules.research_gap_analysis.evidence import EvidenceUnavailable
 
 logger = logging.getLogger("uvicorn.error").getChild("research_gaps")
 SCIENTIFIC_GROUNDING = """Limit absence statements to what the supplied evidence reports unless it establishes broader coverage.
@@ -42,9 +44,9 @@ def _schema_diagnostics(issues, response_format):
     return "; ".join(details)
 
 
-def structured_messages(instructions, payload):
+def structured_messages(instructions, payload, *, compact=False):
     return [{"role": "system", "content": instructions},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":") if compact else None)}]
 
 
 def generation_parameters(settings):
@@ -56,18 +58,28 @@ def generation_parameters(settings):
     }
 
 
+def generation_request(settings, messages, response_format):
+    return structured_payload(messages=messages, response_format=response_format, **generation_parameters(settings))
+
+
+def generation_token_budget(settings):
+    ceiling = settings.gap_generation_max_request_tokens
+    known = safe_request_token_budget(settings, generation_parameters(settings)["model_name"])
+    return min(ceiling, known) if known is not None else ceiling
+
+
 def structured(client: QwenClaimClient, settings, model, name, instructions, payload, validate, sleep=time.sleep,
                *, generation=False, comparison_generation=False, assessment_timeout_seconds=None, clock=time.monotonic,
                json_mode=False, completion_options=None, assessment_name="feasibility assessment",
                response_format=None, on_validation_failure=None, parse_response=None, on_contract_failure=None,
-               json_contract=None):
+               json_contract=None, max_assessment_attempts=3, compact_payload=False):
     response_format = response_format or strict_response_format(model, name)
     provider_format = response_format
     if json_mode:
         instructions += json_contract or ("\nReturn one JSON object conforming to this schema:\n" + json.dumps(
             response_format["json_schema"]["schema"], separators=(",", ":")))
         provider_format = {"type": "json_object"}
-    messages = structured_messages(instructions, payload)
+    messages = structured_messages(instructions, payload, compact=compact_payload)
     options = {}
     deadline = None
     validation_failures = 0
@@ -87,7 +99,7 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
         deadline = clock() + timeout
         options = {"deadline": deadline, **generation_parameters(settings)}
     elif assessment:
-        attempts = min(settings.llm_max_retries + 1, 3)
+        attempts = min(settings.llm_max_retries + 1, max_assessment_attempts)
         deadline = clock() + assessment_timeout_seconds
         options = {"deadline": deadline, **(completion_options or {})}
     for attempt in range(attempts):
@@ -100,6 +112,9 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
         try:
             raw = client.structured_completion(messages, provider_format, **options)
         except (LLMRateLimitError, LLMTimeoutError, LLMTransientProviderError) as error:
+            if generation and isinstance(error, LLMRateLimitError) and error.request_too_large:
+                raise EvidenceUnavailable("The gap request exceeds the safe per-minute token budget.",
+                                          "gap_token_budget_exceeded") from error
             if targeted_feedback:
                 logger.warning("Structured provider failure task=%s type=%s attempt=%d/%d",
                                name, type(error).__name__, attempt + 1, attempts)
@@ -178,4 +193,8 @@ def structured(client: QwenClaimClient, settings, model, name, instructions, pay
                 correction = f"{correction} {guidance}"
         messages = messages[:2] + [{"role": "user", "content":
                                    correction}]
+        if generation and request_token_estimate(generation_request(settings, messages, provider_format),
+                                                  settings.groq_estimated_output_tokens) > generation_token_budget(settings):
+            raise ClaimResponseValidationError("The provider returned invalid output and a correction exceeds the safe request token budget.",
+                                               reason) from None
         sleep(delay)

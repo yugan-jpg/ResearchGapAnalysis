@@ -16,8 +16,8 @@ class WorkInProgress(ValueError):
 
 
 def failure_reason(error):
-    if isinstance(error, EvidenceUnavailable) and error.reason == "stale_evidence":
-        return "stale_evidence"
+    if isinstance(error, EvidenceUnavailable) and error.reason in {"stale_evidence", "gap_token_budget_exceeded"}:
+        return error.reason
     if isinstance(error, ClaimResponseValidationError) and error.reason in {
         "malformed_provider_response", "truncated_response", "response_schema_rejected",
         "candidate_validation_rejected", "duplicate_candidates", "provider_json_validate_failed",

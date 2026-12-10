@@ -1,6 +1,7 @@
 """Run bounded, checkpointed analysis in one application worker."""
 
 from datetime import datetime, timedelta, timezone
+from copy import deepcopy
 from itertools import combinations
 import logging
 from math import ceil
@@ -24,6 +25,7 @@ _steps_per_pass = 10
 _lease_duration = timedelta(minutes=30)
 _candidate_limit = 12
 _optional_stages = {"feasibility", "devils_advocate"}
+_assessment_quota_wait_limit = 120
 
 
 class AnalysisNotFound(ValueError):
@@ -62,6 +64,27 @@ def _stage_status(units):
     return "completed" if "completed" in states else "empty"
 
 
+def _short_quota_wait(seconds):
+    return seconds is not None and 0 <= seconds <= _assessment_quota_wait_limit
+
+
+def _legacy_assessment_units(row):
+    if row.get("assessment_recovery_initialized"):
+        return []
+    recoverable = []
+    for stage in row["stages"]:
+        if stage["stage"] not in _optional_stages:
+            continue
+        for unit in stage["units"]:
+            state = unit["status"], unit.get("reason")
+            skipped = state == ("skipped", "earlier_quota_limit")
+            cooled_down = state == ("failed", "rate_limited") and _short_quota_wait(unit.get("retry_after_seconds"))
+            schema_failure = stage["stage"] == "feasibility" and state == ("failed", "provider_json_validate_failed")
+            if skipped or cooled_down or schema_failure:
+                recoverable.append((stage, unit))
+    return recoverable
+
+
 class PipelineService:
     def __init__(self, database, settings, stages=None):
         self.db, self.settings = database, settings
@@ -94,7 +117,7 @@ class PipelineService:
             "_id": key, "kind": _kind, "request": request.model_dump(mode="json"),
             "status": "awaiting_provenance" if reason else "queued", "reason": reason, "active_stage": None,
             "stages": [{"stage": name, "status": "pending", "units": []} for name in STAGES],
-            "created_at": now, "updated_at": now,
+            "created_at": now, "updated_at": now, "assessment_recovery_initialized": True,
         }
         self.runs.insert_one(row)
         return self._progress(row)
@@ -113,7 +136,8 @@ class PipelineService:
         if row.get("retry_at"):
             seconds = max(0, ceil((_utc(row["retry_at"]) - _now()).total_seconds()))
         request = AnalysisStart.model_validate(row["request"])
-        can_continue = (status in {"queued", "paused"} and not seconds
+        reopen_assessments = status == "partial" and bool(_legacy_assessment_units(row))
+        can_continue = ((status in {"queued", "paused"} or reopen_assessments) and not seconds
                         or status == "awaiting_provenance" and self._papers(request) is None)
         return AnalysisProgress(run_id=row["_id"], request=request, status=status,
                                 active_stage=row["active_stage"], stages=row["stages"], reason=reason,
@@ -135,12 +159,56 @@ class PipelineService:
             raise AnalysisConflict(reason)
         return progress
 
+    def apply_critic_assessment(self, run_id, assessment_id):
+        """Attach a current standalone revision to its saved failed pipeline checkpoint."""
+        row = self._get(run_id)
+        request = AnalysisStart.model_validate(row["request"])
+        if reason := self._papers(request):
+            raise AnalysisConflict(reason)
+        critic = CriticService(self.db, self.settings)
+        record = critic.repo.get(assessment_id, request.provenance_mode)
+        if not record or record["status"] != "completed":
+            raise AnalysisConflict("critic_assessment_unavailable")
+        stage = next(item for item in row["stages"] if item["stage"] == "devils_advocate")
+        unit = next((item for item in stage["units"] if item["key"] == record["gap_id"]), None)
+        if not unit:
+            raise AnalysisConflict("critic_checkpoint_mismatch")
+        prior_id = unit["details"].get("assessment_id")
+        if unit["status"] == "completed" and prior_id == assessment_id:
+            return self._progress(row)
+        if row["status"] != "partial" or unit["status"] != "failed" or not prior_id or not record.get("reevaluated_from"):
+            raise AnalysisConflict("critic_checkpoint_mismatch")
+        assessment = critic.present(record)
+        if not assessment.current or assessment.result is None:
+            raise AnalysisConflict("critic_assessment_unavailable")
+
+        previous_stages = deepcopy(row["stages"])
+        unit.update(status="completed", reason=None, retry_after_seconds=None,
+                    details={"assessment_id": assessment_id, "assessment_status": "completed", "reused": True})
+        stage["status"] = _stage_status(stage["units"])
+        partial = any(item["status"] in {"partial", "failed"} for item in row["stages"])
+        result = self.runs.find_one_and_update(
+            {"_id": run_id, "kind": _kind, "status": "partial", "updated_at": row["updated_at"],
+             "stages": previous_stages},
+            {"$set": {"stages": row["stages"], "status": "partial" if partial else "completed",
+                      "reason": "some_stages_incomplete" if partial else None, "updated_at": _now()}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if result is None:
+            raise AnalysisConflict("critic_checkpoint_changed")
+        return self._progress(result)
+
     def _claim(self, run_id):
         now = _now()
+        claimable = [{"status": {"$in": ["queued", "paused", "awaiting_provenance"]}},
+                     {"status": "running", "lease_until": {"$lte": now}}]
+        legacy = self.runs.find_one({"_id": run_id, "kind": _kind, "status": "partial",
+                                     "assessment_recovery_initialized": {"$ne": True}}, {"stages": 1})
+        if legacy and _legacy_assessment_units(legacy):
+            claimable.append({"status": "partial", "assessment_recovery_initialized": {"$ne": True}})
         return self.runs.find_one_and_update(
             {"_id": run_id, "kind": _kind, "$and": [
-                {"$or": [{"status": {"$in": ["queued", "paused", "awaiting_provenance"]}},
-                         {"status": "running", "lease_until": {"$lte": now}}]},
+                {"$or": claimable},
                 {"$or": [{"retry_at": None}, {"retry_at": {"$lte": now}}]},
             ]},
             {"$set": {"status": "running", "lease_id": uuid4().hex, "lease_until": now + _lease_duration,
@@ -151,7 +219,7 @@ class PipelineService:
     def _save(self, row, *, status="running", reason=None, retry_after_seconds=None):
         now = _now()
         fields = {"stages": row["stages"], "active_stage": row["active_stage"], "status": status,
-                  "reason": reason, "updated_at": now}
+                  "reason": reason, "updated_at": now, "assessment_recovery_initialized": True}
         update = {"$set": fields}
         if status == "running":
             fields["lease_until"] = now + _lease_duration
@@ -197,14 +265,27 @@ class PipelineService:
     def _work(self, key, call, args, stage, previous):
         retry_failed = (previous and previous["reason"] in {"rate_limited", "provider_timeout", "provider_unavailable"}
                         and stage in {"claim_extraction", "contradiction_detection"})
+        options = {"retry_failed": True} if retry_failed else {}
+        quota_retry = previous and previous["reason"] == "rate_limited"
+        if stage == "devils_advocate" and quota_retry and (prior := previous["details"].get("assessment_id")):
+            options["reevaluate_from"] = prior
         try:
-            result = call(*args, **({"retry_failed": True} if retry_failed else {}))
+            result = call(*args, **options)
         except Exception as error:
             result = stage_failure(error)
             logger.warning("Phase 9 stage=%s reason=%s error_type=%s", stage, result.reason, type(error).__name__)
-        deferred = result.needs_resume and stage not in _optional_stages
+        deferred = result.needs_resume
+        reason, seconds = result.reason, result.retry_after_seconds
+        if stage in _optional_stages:
+            deferred = reason == "rate_limited" and _short_quota_wait(seconds) and not quota_retry
+            if deferred:
+                seconds = max(1, seconds)
+            else:
+                if reason == "rate_limited" and quota_retry:
+                    reason = "assessment_quota_retry_exhausted"
+                seconds = None
         return AnalysisUnit(key=key, status="deferred" if deferred else result.status,
-                            reason=result.reason, details=result.details, retry_after_seconds=result.retry_after_seconds)
+                            reason=reason, details=result.details, retry_after_seconds=seconds)
 
     def execute(self, run_id):
         """Called by the API background task. One bounded pass per explicit request."""
@@ -222,9 +303,15 @@ class PipelineService:
 
     def _execute(self, row):
         request = AnalysisStart.model_validate(row["request"])
+        recoverable = _legacy_assessment_units(row)
+        for stage, unit in recoverable:
+            stage["status"] = "deferred"
+            unit["status"] = "deferred"
+        if recoverable:
+            ranking = next(stage for stage in row["stages"] if stage["stage"] == "ranking")
+            ranking.update(status="pending", units=[])
         collected = {item["stage"]: item["units"] for item in row["stages"]}
         used = 0
-        quota_exhausted = any(unit["reason"] == "rate_limited" for stage in _optional_stages for unit in collected[stage])
         for stage, snapshot in zip(STAGES, row["stages"], strict=True):
             units = snapshot["units"]
             if snapshot["status"] in {"completed", "partial", "failed", "skipped", "empty"}:
@@ -250,20 +337,12 @@ class PipelineService:
                 snapshot["status"] = "running"
                 if not self._save(row):
                     return
-                optional = stage in _optional_stages
-                if quota_exhausted and optional:
-                    outcome = AnalysisUnit(key=key, status="skipped", reason="earlier_quota_limit")
-                else:
-                    outcome = self._work(key, call, args, stage, existing)
-                    used += 1
-                quota_exhausted |= optional and outcome.reason == "rate_limited"
-                defer = not optional and outcome.status == "deferred"
-                if defer:
-                    outcome.status = "deferred"
+                outcome = self._work(key, call, args, stage, existing)
+                used += 1
                 if existing:
                     units.remove(existing)
                 units.append(outcome.model_dump(mode="json"))
-                if defer:
+                if outcome.status == "deferred":
                     snapshot["status"] = "deferred"
                     self._save(row, status="paused", reason=outcome.reason or "additional_work",
                                retry_after_seconds=outcome.retry_after_seconds)

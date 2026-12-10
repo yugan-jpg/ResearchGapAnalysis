@@ -36,6 +36,14 @@ def retrieval_config(settings):
     )
 
 
+def claim_window(text, quote):
+    start = text.index(quote)
+    end = start + len(quote)
+    left, right = max(0, start - CONTEXT_RADIUS), min(len(text), end + CONTEXT_RADIUS)
+    before, after = text[left:start].strip(), text[end:right].strip()
+    return left, right, f"{before} [quoted span] {after}" if before or after else None
+
+
 def claim_evidence(database, row, *, reference, origin, comparison_id=None):
     """Capture attribution context and bind the exact verified claim to its current source."""
     quote = row.get("supporting_evidence", row.get("quote"))
@@ -47,11 +55,7 @@ def claim_evidence(database, row, *, reference, origin, comparison_id=None):
     paper = database.papers.find_one({"paper_id": source["paper_id"]}, {"metadata.title": 1}) or {}
     title = (paper.get("metadata") or {}).get("title")
     title = title.strip()[:300] if isinstance(title, str) else None
-    start = text.index(quote)
-    before = text[max(0, start - CONTEXT_RADIUS):start].strip()
-    end = start + len(quote)
-    after = text[end:end + CONTEXT_RADIUS].strip()
-    surrounding = f"{before} [quoted span] {after}" if before or after else None
+    _, _, surrounding = claim_window(text, quote)
     return EvidenceItem(reference=reference, origin=origin, kind="trusted_claim", **source, quote=quote,
                         claim_id=row["claim_id"], claim_text=row["claim_text"], category=row["category"],
                         comparison_id=comparison_id, paper_title=title, surrounding_text=surrounding,

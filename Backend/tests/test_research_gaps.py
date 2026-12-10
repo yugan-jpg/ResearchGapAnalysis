@@ -23,14 +23,15 @@ from app.modules.contradiction_detection.context import build_context, context_h
 from app.modules.contradiction_detection.repository import ComparisonRepository, _digest
 from app.modules.embeddings.errors import EmbeddingModelError
 from app.modules.feasibility_checker.service import FeasibilityService, INSTRUCTIONS as FEASIBILITY_INSTRUCTIONS, _validate as validate_feasibility
+from app.modules.research_gap_analysis import limitation
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, select_evidence
 from app.modules.research_gap_analysis.deduplication import normalize_question
 from app.modules.research_gap_analysis.jobs import WorkInProgress, acquire
-from app.modules.research_gap_analysis.llm import structured
+from app.modules.research_gap_analysis.llm import generation_request, structured, structured_messages
 from app.modules.research_gap_analysis.service import GapService, INSTRUCTIONS as COMPARISON_INSTRUCTIONS, _validate as validate_comparison
 from app.schemas.comparisons import Candidate, ClaimSource
 from app.schemas.research_gaps import (ClaimReference, FeasibilityModelOutput, GapRequest, ProposedFeasibility,
-                                       ProposedGap, ProposedGaps)
+                                       ProposedGap, ProposedGaps, ProposedLimitationGaps)
 
 
 def add_comparison(db, settings, suffix="", mode="genuine", relationship="direct_contradiction", mismatches=None,
@@ -964,16 +965,87 @@ def test_gap_model_and_reasoning_changes_bypass_cached_empty_results(setup, sett
     assert fake.calls == 2
 
 
-def test_learned_provider_quota_blocks_an_oversize_request(setup, provider_settings):
+def test_learned_provider_quota_blocks_an_oversize_request(setup, provider_settings, monkeypatch):
     db, _, cid = setup
     settings, monitor = provider_settings
     settings = settings.model_copy(update={"gap_generation_max_completion_tokens": 4096})
     monitor.observe(settings.llm_model_name, {"x-ratelimit-limit-tokens": "4000"}, {"total_tokens": 5}, 5,
                     provider=quota_provider(settings.llm_api_url))
     transport = RecordedTransport()
-    with pytest.raises(LLMRateLimitError, match="safe per-minute token budget"):
+    monkeypatch.setattr(routes, "get_database", lambda: db)
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.modules.research_gap_analysis.service.QwenClaimClient", lambda s: QwenClaimClient(s, transport))
+    response = TestClient(app).post("/api/research-gaps/generate", json={"comparison_ids": [cid]})
+    assert response.status_code == 409 and response.headers["X-Evidence-Outcome"] == "gap_token_budget_exceeded"
+    assert "Retry-After" not in response.headers and not transport.requests
+    assert db.analysis_runs.count_documents({}) == 0
+
+
+def test_comparison_token_budget_removes_duplicates_and_keeps_both_source_passages(setup, provider_settings):
+    db, _, _ = setup
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"gap_generation_max_completion_tokens": 3072})
+    cid = add_comparison(db, settings, "token-budget", methods="Estimates apply only to the sampled sites. " * 25)
+    original, _, fingerprint = select_evidence(db, settings, [cid], "genuine", for_generation=True)
+    fmt = strict_response_format(ProposedGaps, "research_gap_candidates")
+    full = generation_request(settings, structured_messages(COMPARISON_INSTRUCTIONS, original), fmt)
+    cap = request_token_estimate(full, 0) - 240
+    settings = settings.model_copy(update={"gap_generation_max_request_tokens": cap})
+    transport = RecordedTransport(provider_response({"candidates": [proposal()]}))
+    service = GapService(db, settings, QwenClaimClient(settings, transport))
+    rows, reused = service.generate([cid], "genuine")
+    (wire, _), = transport.requests
+    assert not reused and wire["max_completion_tokens"] == 3072 and request_token_estimate(wire, 0) <= cap
+    prior, = original["comparisons"]
+    packed, = json.loads(wire["messages"][1]["content"])["comparisons"]
+    assert set(packed["primary"]) < set(prior["primary"])
+    assert packed["primary"]["comparable_scope"] and packed["secondary"]["comparable_scope"]
+    for before, after in zip(prior["sources"], packed["sources"], strict=True):
+        assert after["verification_context"]["passages"] == before["verification_context"]["passages"]
+        assert after["quote"] == before["quote"] and after["reference"] == before["reference"]
+    assert rows[0].evidence_fingerprint == fingerprint and service.get(rows[0].gap_id, "genuine").current
+
+
+def test_limitation_token_budget_keeps_exact_qualifiers_and_rejects_omitted_alias(limitation_setup, provider_settings):
+    db, _, claim_refs = limitation_setup
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"gap_generation_max_completion_tokens": 3072})
+    db.paper_chunks.insert_one({"paper_id": MOZAMBIQUE_PAPER, "chunk_id": "neighbor", "chunk_index": 11,
+                                "page_number": 11, "text": "The tables summarize the routine site characteristics. " * 35})
+    original, _, fingerprint = limitation.select_limitation_evidence(db, settings, claim_refs, "genuine", for_generation=True)
+    fmt = strict_response_format(ProposedLimitationGaps, "limitation_gap_candidates")
+    full = generation_request(settings, structured_messages(limitation.INSTRUCTIONS, original), fmt)
+    settings = settings.model_copy(update={"gap_generation_max_request_tokens": request_token_estimate(full, 0) - 500})
+    rejected = provider_response({"candidates": [limitation_proposal(qualifying_refs=["S2"])]})
+    transport = RecordedTransport(rejected, provider_response({"candidates": [limitation_proposal()]}))
+    service = GapService(db, settings, QwenClaimClient(settings, transport))
+    with pytest.raises(ClaimResponseValidationError):
+        generate_limitation(service, claim_refs)
+    rows, reused = generate_limitation(service, claim_refs)
+    assert not reused and rows[0].evidence_fingerprint == fingerprint
+    for wire, _ in transport.requests:
+        assert wire["max_completion_tokens"] == 3072
+        assert request_token_estimate(wire, 0) <= settings.gap_generation_max_request_tokens
+        packed = json.loads(wire["messages"][1]["content"])
+        assert packed["trusted_claims"] == original["trusted_claims"]
+        assert packed["anchor_eligible_refs"] == original["anchor_eligible_refs"]
+        assert packed["source_passages"] == original["source_passages"][:1]
+        assert packed["contexts"][0]["passage_refs"] == ["S1"]
+    assert "we cannot exclude biases" in rows[0].evidence[-1].quote
+
+
+def test_gap_correction_cannot_exceed_the_request_budget(setup, provider_settings):
+    db, _, cid = setup
+    settings, _ = provider_settings
+    settings = settings.model_copy(update={"gap_generation_max_completion_tokens": 3072, "verifier_malformed_retries": 1})
+    payload, _, _ = select_evidence(db, settings, [cid], "genuine", for_generation=True)
+    fmt = strict_response_format(ProposedGaps, "research_gap_candidates")
+    wire = generation_request(settings, structured_messages(COMPARISON_INSTRUCTIONS, payload), fmt)
+    settings = settings.model_copy(update={"gap_generation_max_request_tokens": request_token_estimate(wire, 0)})
+    transport = RecordedTransport(provider_response({"wrong_root": []}))
+    with pytest.raises(ClaimResponseValidationError, match="correction exceeds") as error:
         GapService(db, settings, QwenClaimClient(settings, transport)).generate([cid], "genuine")
-    assert not transport.requests
+    assert error.value.reason == "response_schema_rejected" and len(transport.requests) == 1
 
 
 @pytest.mark.parametrize("status,expected,outcome", [(400, 502, "provider_json_validate_failed"), (429, 429, "rate_limited")])
@@ -1106,12 +1178,13 @@ def test_feasibility_local_rejection_has_specific_schema_codes(field, value, err
 def run_mock_feasibility(settings, transport):
     return structured(QwenClaimClient(settings, transport), settings, FeasibilityModelOutput, "preliminary_feasibility",
                       FEASIBILITY_INSTRUCTIONS, {}, lambda result: validate_feasibility(result, {"L1"}),
-                      sleep=lambda seconds: None, assessment_timeout_seconds=180)
+                      sleep=lambda seconds: None, assessment_timeout_seconds=180, json_mode=True, max_assessment_attempts=2)
 
 
 @pytest.mark.parametrize("failure,diagnostic", [
     ("schema", "datasets (list_type)"),
     ("reference", "feasibility_reference_not_supplied"),
+    ("provider_schema", "provider_json_validate_failed"),
 ])
 def test_feasibility_corrective_retry_uses_safe_validation_details(provider_settings, caplog, failure, diagnostic):
     settings, _ = provider_settings
@@ -1119,14 +1192,19 @@ def test_feasibility_corrective_retry_uses_safe_validation_details(provider_sett
     invalid = feasibility()
     if failure == "schema":
         invalid.update(datasets="private-provider-value", **{"private-extra-field": True})
-    else:
+    elif failure == "reference":
         invalid["dimensions"]["methodology"].update(status="evidence_supported", evidence_refs=["private-invented-id"])
-    transport = RecordedTransport(provider_response(invalid), provider_response(feasibility()))
+    first_response = (httpx.Response(400, json={"error": {"code": "json_validate_failed"}})
+                      if failure == "provider_schema" else provider_response(invalid))
+    transport = RecordedTransport(first_response, provider_response(feasibility()))
     assert run_mock_feasibility(settings, transport).classification == "conditionally_feasible"
     first, second = [request for request, _ in transport.requests]
+    assert first["response_format"] == second["response_format"] == {"type": "json_object"}
     assert first["messages"] == second["messages"][:2]
+    assert 'unknown_requirements' in first["messages"][0]["content"]
     correction = second["messages"][2]["content"]
-    assert diagnostic in correction and diagnostic in caplog.text
+    assert diagnostic in caplog.text
+    assert diagnostic in correction
     if failure == "schema":
         assert "<field> (extra_forbidden)" in correction
     for private in ("private-provider-value", "private-extra-field", "private-invented-id", "secret-key"):
@@ -1134,8 +1212,8 @@ def test_feasibility_corrective_retry_uses_safe_validation_details(provider_sett
 
 
 @pytest.mark.parametrize("sequence,expected,attempts,corrections", [
-    ([503, 503, 503], LLMTransientProviderError, 3, 0),
-    ([503, 200, 200], ClaimResponseValidationError, 3, 1),
+    ([503, 503, 503], LLMTransientProviderError, 2, 0),
+    ([503, 200, 200], ClaimResponseValidationError, 2, 0),
     ([200, 200], ClaimResponseValidationError, 2, 1),
     ([200, 429], LLMRateLimitError, 2, 1),
 ])
@@ -1210,6 +1288,7 @@ def test_feasibility_api_persists_and_reports_distinct_results(setup, provider_s
     else:
         assert stored["status"] == "failed" and stored["result"] is None
     assert len(transport.requests) == 1
+    assert transport.requests[0][0]["response_format"] == {"type": "json_object"}
     assert client.get(path).json()["current"]
     assert all(value not in caplog.text + response.text for value in ("private error", "private-reference", "secret-key"))
 
@@ -1450,17 +1529,22 @@ def test_comparison_shared_deadline_is_at_most_180_seconds(provider_settings):
 
 
 @pytest.mark.parametrize("origin,provider_headers,headroom,after,dispatches", [
-    ("local_preflight", {}, "2250", None, 0),
+    ("local_preflight", {}, "2200", "60", 0),
     ("provider_429", {"x-ratelimit-remaining-tokens": "123", "Retry-After": "12"}, "123", "12", 1),
     ("provider_429", {}, "unknown", None, 1),
 ])
 def test_comparison_rate_limit_origin_and_safe_quota_diagnostics(setup, provider_settings, monkeypatch, caplog,
                                                                  origin, provider_headers, headroom, after, dispatches):
     db, _, comparison_id = setup
-    settings, _ = provider_settings
+    settings, monitor = provider_settings
     settings = settings.model_copy(update={"gap_generation_model_name": settings.verifier_model_name,
         "gap_generation_max_completion_tokens": 4096, "llm_max_retries": 0,
-        "verifier_tokens_per_minute": 2500 if origin == "local_preflight" else 0})
+        "verifier_tokens_per_minute": 8000 if origin == "local_preflight" else 0,
+        "groq_max_throttle_wait_seconds": 1})
+    if origin == "local_preflight":
+        monitor.clock = lambda: 100.0
+        monitor.observe(settings.verifier_model_name, {}, {"total_tokens": 5000}, 5000,
+                        provider=quota_provider(settings.llm_api_url))
     transport = RecordedTransport(httpx.Response(429, headers=provider_headers,
         json={"error": {"message": "private-provider-body"}}))
     monkeypatch.setattr(routes, "get_database", lambda: db)

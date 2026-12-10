@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Analysis, Library } from './Workspace';
 import { Results } from './Results';
-import { DEFAULT_OPTIONS, analysisOptions, eligible, isActiveRun, isPdf, paperSelection } from './analysisState';
+import { DEFAULT_OPTIONS, analysisOptions, isActiveRun, isPdf, paperSelection, selectedPapers } from './analysisState';
 import { useAnalysisRun } from './useAnalysisRun';
 import { continueAnalysis, listPapers, startAnalysis, uploadAndStartAnalysis, uploadPapers } from './services/apiClient';
 
@@ -15,15 +15,13 @@ function currentView() {
 
 export default function App() {
   const [view, setView] = useState(currentView);
-  const [papers, setPapers] = useState([]);
+  const [{ papers, selectedIds, options }, setPaperSetup] = useState({ papers: [], selectedIds: [], options: DEFAULT_OPTIONS });
   const [total, setTotal] = useState(0);
   const [loadedThrough, setLoadedThrough] = useState(0);
   const [libraryError, setLibraryError] = useState('');
   const [libraryLoading, setLibraryLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState(null);
-  const [selected, setSelected] = useState([]);
-  const [options, setOptions] = useState(DEFAULT_OPTIONS);
   const [action, setAction] = useState('');
   const [mutationError, setMutationError] = useState('');
   const run = useAnalysisRun(view === 'results');
@@ -46,10 +44,13 @@ export default function App() {
     try {
       const { papers: rows, total: count } = await listPapers({ skip, signal: controller.signal });
       if (controller.signal.aborted) return;
-      setPapers((current) => skip ? [...new Map([...current, ...rows].map((paper) => [paper.id, paper])).values()] : rows);
+      setPaperSetup((current) => {
+        const nextPapers = skip ? [...new Map([...current.papers, ...rows].map((paper) => [paper.id, paper])).values()] : rows;
+        const nextIds = selectedPapers(current.selectedIds, nextPapers, current.options.provenance_mode).map(({ id }) => id);
+        return { ...current, papers: nextPapers, selectedIds: nextIds };
+      });
       setTotal(count);
       setLoadedThrough(skip + rows.length);
-      if (!skip) setSelected((ids) => ids.filter((id) => rows.some((paper) => paper.id === id)));
     } catch (error) {
       if (!controller.signal.aborted) setLibraryError(error.message);
     } finally {
@@ -68,15 +69,26 @@ export default function App() {
     };
   }, []);
 
-  const selection = selected.map((id) => papers.find((paper) => paper.id === id)).filter((paper) => eligible(paper, options.provenance_mode));
+  const selection = selectedPapers(selectedIds, papers, options.provenance_mode);
 
-  function changeMode(mode) {
-    setOptions((previous) => ({ ...previous, provenance_mode: mode }));
-    setSelected((ids) => ids.filter((id) => eligible(papers.find((paper) => paper.id === id), mode)));
+  function setOptions(update) {
+    setPaperSetup((current) => ({ ...current, options: update(current.options) }));
   }
 
-  function toggle(paper) {
-    setSelected((ids) => paperSelection(ids, paper, options.provenance_mode));
+  function changeMode(mode) {
+    setPaperSetup((current) => ({
+      ...current,
+      options: { ...current.options, provenance_mode: mode },
+      selectedIds: selectedPapers(current.selectedIds, current.papers, mode).map(({ id }) => id),
+    }));
+  }
+
+  function setPaperSelected(id, checked) {
+    setPaperSetup((current) => {
+      const paper = current.papers.find((paper) => paper.id === id);
+      const nextIds = paperSelection(current.selectedIds, paper, current.options.provenance_mode, checked);
+      return { ...current, selectedIds: nextIds };
+    });
   }
 
   async function onUpload(files) {
@@ -167,10 +179,11 @@ export default function App() {
     </header>
     <main id="workspace" tabIndex={-1} ref={workspace} className="workspace">
       {view === 'library' && <Library papers={papers} total={total} selection={selection} mode={options.provenance_mode}
-        onMode={changeMode} toggle={toggle} onAnalysis={() => navigate('analysis')} loadPapers={() => loadLibrary()}
+        onMode={changeMode} onSelectionChange={setPaperSelected} onAnalysis={() => navigate('analysis')} loadPapers={() => loadLibrary()}
         loadMore={() => loadLibrary(loadedThrough)} loading={libraryLoading} error={libraryError} uploading={uploading}
         uploadMessage={uploadMessage} onUpload={onUpload} />}
-      {view === 'analysis' && <Analysis options={options} setOptions={setOptions} onMode={changeMode} selection={selection} toggle={toggle}
+      {view === 'analysis' && <Analysis options={options} setOptions={setOptions} onMode={changeMode} selection={selection}
+        onSelectionChange={setPaperSelected}
         run={run.progress} runId={run.runId} runningError={run.progressError} mutationError={mutationError} action={activeAction}
         onStart={onStart} onContinue={onContinue} onOpen={(id) => { setMutationError(''); run.open(id); }} onRefresh={checkProgress}
         onResults={() => navigate('results')} onLibrary={() => navigate('library')} papers={papers} />}

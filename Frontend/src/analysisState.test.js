@@ -1,14 +1,30 @@
 import { describe, expect, it } from 'vitest';
-import { assessmentView, eligible, paperSelection, pollDelay, resultRevision } from './analysisState';
+import { assessmentView, paperSelection, paperSelectionIssue, pollDelay, resultRevision, selectedPapers } from './analysisState';
 
 describe('analysis states', () => {
   it('allows at most three processed papers with matching reviewed provenance', () => {
-    const paper = { id: 'new', status: 'processed', provenance: 'unknown' };
-    expect(eligible(paper, 'genuine')).toBe(false);
-    expect(eligible({ ...paper, status: 'processing', provenance: 'genuine' }, 'genuine')).toBe(false);
-    expect(paperSelection([], { ...paper, provenance: 'synthetic' }, 'genuine')).toEqual([]);
-    expect(paperSelection(['a', 'b', 'c'], { ...paper, provenance: 'genuine' }, 'genuine')).toEqual(['a', 'b', 'c']);
-    expect(paperSelection(['new'], { ...paper, provenance: 'genuine' }, 'genuine')).toEqual([]);
+    const paper = { id: 'new', status: 'processed', provenance: 'genuine' };
+    const unknown = { ...paper, provenance: 'unknown' };
+    const synthetic = { ...paper, provenance: 'synthetic' };
+    const processing = { ...paper, status: 'processing' };
+    expect(paperSelectionIssue(unknown, 'genuine')).toMatch(/provenance review/);
+    expect(paperSelectionIssue(processing, 'genuine')).toMatch(/finish processing/);
+    expect(paperSelectionIssue(synthetic, 'genuine')).toMatch(/Switch to Synthetic papers/);
+    for (const blocked of [unknown, synthetic, processing]) expect(paperSelection([], blocked, 'genuine', true)).toEqual([]);
+    expect(paperSelection([], synthetic, 'synthetic', true)).toEqual(['new']);
+    expect(paperSelection(['a', 'b'], paper, 'genuine', true)).toEqual(['a', 'b', 'new']);
+    expect(paperSelection(['a', 'b', 'c'], paper, 'genuine', true)).toEqual(['a', 'b', 'c']);
+    expect(paperSelection(['new'], paper, 'genuine', true)).toEqual(['new']);
+    expect(paperSelection(['new'], paper, 'genuine', false)).toEqual([]);
+  });
+
+  it('frees slots when refreshed metadata invalidates selected papers', () => {
+    const genuine = { status: 'processed', provenance: 'genuine' };
+    const papers = [{ ...genuine, id: 'a', provenance: 'unknown' }, { ...genuine, id: 'b' }, { ...genuine, id: 'd' }];
+    const remaining = selectedPapers(['a', 'b', 'c'], papers, 'genuine').map(({ id }) => id);
+    expect(remaining).toEqual(['b']);
+    expect(paperSelection(remaining, papers[2], 'genuine', true)).toEqual(['b', 'd']);
+    expect(selectedPapers(['b', 'd'], papers, 'synthetic')).toEqual([]);
   });
 
   it('polls active runs and honors quota waits and terminal outcomes', () => {
@@ -16,7 +32,8 @@ describe('analysis states', () => {
     expect(pollDelay({ status: 'paused', retry_after_seconds: 45 })).toBe(45150);
     expect(pollDelay({ status: 'awaiting_provenance' })).toBeNull();
     expect(pollDelay({ status: 'paused', can_continue: true })).toBeNull();
-    expect(pollDelay({ status: 'partial' }, true)).toBeNull();
+    expect(pollDelay({ status: 'partial' })).toBeNull();
+    expect(pollDelay({ status: 'partial', can_continue: true }, true)).toBe(2500);
   });
 
   it('changes the results revision only when relevant stage work or terminal status changes', () => {
@@ -37,6 +54,9 @@ describe('analysis states', () => {
     const rejection = { verdict: 'rejected' };
     expect(assessmentView({ current: false, status: 'stale', result: rejection }, null).result).toBeNull();
     expect(assessmentView(null, { status: 'failed', reason: 'rate_limited' }).status).toBe('failed');
+    const limited = { status: 'failed', failure_reason: 'rate_limited' };
+    expect(assessmentView(limited, { status: 'deferred', reason: 'rate_limited' })).toMatchObject({ status: 'deferred', result: null });
+    expect(assessmentView(limited, { status: 'failed', reason: 'assessment_quota_retry_exhausted' }).reason).toMatch(/after the assessment retry/);
     expect(assessmentView(null, null, true).status).toBe('skipped');
     expect(assessmentView(null, null).status).toBe('missing');
     expect(assessmentView({ current: true, status: 'completed', result: rejection }, null).result).toEqual(rejection);

@@ -30,7 +30,7 @@ Open [Research+](http://localhost:5173). If the API uses another address, set `V
 - In **Paper Library**, search by title, author, or filename. Select one to three processed papers with reviewed provenance matching the chosen scope. Uploads in the library use the paper upload endpoint and appear after refresh.
 - In **Analysis**, enter an optional run title, adjust the bounds in **Advanced settings** if needed, and start the run when authorized. The title labels the run. Evidence comes from the selected papers.
 - The **Upload a PDF for analysis** action uses the Phase 9 multipart endpoint. Newly uploaded papers wait for provenance review. An authorized operator verifies the publication and classifies it using the backend review process. Use **Check review status** afterward. [Provenance review commands](../Backend/README.md#setup-and-run)
-- The progress view displays the nine stages, quota timing, item outcomes, and available continuation. Use **Continue run** when the API allows another batch. Terminal runs stop polling. Partial runs can still show ranked candidates when optional assessments fail or are skipped.
+- The progress view displays the nine stages, quota timing, and item outcomes. Use **Continue run** after a quota cooldown or **Continue assessments** on an eligible saved partial run. Ranked candidates remain visible during the wait. Results refresh as further assessments complete.
 
 The UI labels ranking as advisory and keeps missing, skipped, failed, and completed assessments distinct.
 

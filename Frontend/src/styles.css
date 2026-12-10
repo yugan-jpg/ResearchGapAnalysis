@@ -189,10 +189,15 @@ input[type="checkbox"] { accent-color: var(--blue); height: 17px; width: 17px; m
 .paper-table thead { background: var(--soft); color: var(--muted); font-size: .78rem; }
 .paper-table th, .paper-table td { border-top: 1px solid var(--line); padding: 12px 12px; vertical-align: middle; }
 .paper-table thead th { font-weight: 650; padding-block: 9px; }
-.paper-table :is(th, td):first-child { padding-left: 18px; width: 40px; }
+.paper-table :is(th, td):first-child { padding-inline: 6px 0; width: 50px; }
+.paper-table td:first-child { padding-block: 3px; }
 .paper-table :is(th, td):last-child { padding-right: 18px; text-align: right; }
 .paper-table tbody th { font-weight: 400; overflow-wrap: anywhere; }
 .paper-title { display: block; color: var(--navy); font-weight: 650; }
+.paper-title--selectable, .paper-checkbox:has(input:enabled), .paper-checkbox input:enabled { cursor: pointer; }
+.paper-title--selectable:hover { text-decoration: underline; }
+.paper-checkbox { display: grid; place-items: center; width: 44px; min-height: 44px; }
+.paper-table .status { white-space: nowrap; overflow-wrap: normal; }
 .paper-table small { display: block; color: var(--muted); margin-top: 3px; font-size: .8rem; }
 .paper-table tbody tr:hover { background: var(--soft); }
 .paper-table tbody tr.selected-row { background: var(--selected); }
@@ -352,7 +357,6 @@ summary.stage-row:hover, .active-stage { background: var(--soft); }
   .mobile-library-tools { padding-inline: 12px; }
   .catalogue-tools .small { flex: 0 0 auto; }
   .paper-table th:nth-child(n + 3), .paper-table td:nth-child(n + 3) { display: none; }
-  .paper-table :is(th, td):first-child { padding-left: 12px; width: 35px; }
   .paper-table th:nth-child(2) { padding-right: 12px; }
   .mobile-paper-data { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; margin-top: 6px; font-size: .78rem; }
   .side-panel, .form-panel, .progress-panel, .resume-panel { padding: 16px; }

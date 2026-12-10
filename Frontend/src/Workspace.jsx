@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { eligible, explain, isActiveRun, isPdf, label, paperTitle, STAGES } from './analysisState';
+import { useEffect, useId, useRef, useState } from 'react';
+import { explain, isActiveRun, isPdf, label, MAX_SELECTED_PAPERS, paperSelectionIssue, paperTitle, STAGES } from './analysisState';
 
 const statusTitles = {
   processed: 'Processed',
@@ -60,7 +60,7 @@ function SelectedPapers({ selection, remove }) {
       <div><strong>{paperTitle(paper)}</strong>
         {paper.pages != null && <small>{paper.pages} {paper.pages === 1 ? 'page' : 'pages'}</small>}
       </div>
-      <button className="text-button" type="button" aria-label={`Remove ${paperTitle(paper)}`} onClick={() => remove(paper)}>Remove</button>
+      <button className="text-button" type="button" aria-label={`Remove ${paperTitle(paper)}`} onClick={() => remove(paper.id, false)}>Remove</button>
     </li>)}
   </ul>;
 }
@@ -79,11 +79,13 @@ function ProvenanceReview({ papers, onRefresh }) {
 }
 
 export function Library({
-  papers, total, selection, mode, onMode, toggle, onAnalysis, loadPapers, loadMore, loading, error, uploading, uploadMessage, onUpload,
+  papers, total, selection, mode, onMode, onSelectionChange, onAnalysis, loadPapers, loadMore, loading, error, uploading,
+  uploadMessage, onUpload,
 }) {
   const [search, setSearch] = useState('');
   const [reviewId, setReviewId] = useState('');
   const reviewPanel = useRef(null);
+  const selectionPrefix = useId();
   const review = papers.find(({ id }) => id === reviewId);
   const shown = papers.filter((paper) => [
     paperTitle(paper), paper.filename, ...(paper.authors || []), paper.provenance,
@@ -117,16 +119,24 @@ export function Library({
             <th scope="col">Provenance</th><th scope="col">Processing</th><th scope="col">Pages</th></tr></thead>
           <tbody>{shown.map((paper) => {
             const selected = selection.some(({ id }) => id === paper.id);
-            const allowed = eligible(paper, mode);
-            const full = selection.length >= 3 && !selected;
+            const full = selection.length >= MAX_SELECTED_PAPERS && !selected;
+            const issue = paperSelectionIssue(paper, mode) || (full ? 'Three papers selected. Remove one to add another.' : '');
+            const checkboxId = `${selectionPrefix}-${paper.id}`;
+            const issueId = `${checkboxId}-issue`;
             return <tr key={paper.id} className={selected ? 'selected-row' : ''}>
-              <td><input type="checkbox" aria-label={`Select ${paperTitle(paper)}`} checked={selected}
-                disabled={!allowed || full} onChange={() => toggle(paper)} /></td>
-              <th scope="row"><span className="paper-title">{paperTitle(paper)}</span>
+              <td><label className="paper-checkbox">
+                <input id={checkboxId} type="checkbox" aria-label={`Select ${paperTitle(paper)}`} checked={selected}
+                  disabled={!!issue} aria-describedby={issue ? issueId : undefined}
+                  onChange={(event) => onSelectionChange(paper.id, event.currentTarget.checked)} />
+              </label></td>
+              <th scope="row"><label htmlFor={checkboxId} className={issue ? 'paper-title' : 'paper-title paper-title--selectable'}>
+                {paperTitle(paper)}
+              </label>
                 {paper.authors?.length > 0 && <small>{paper.authors.join(', ')}</small>}
                 {paper.filename && paper.title && paper.filename !== paper.title && <small>{paper.filename}</small>}
                 <span className="mobile-paper-data"><Status value={paper.provenance} /><Status value={paper.status} />
                   {paper.pages != null && <span className="muted">{paper.pages} pp.</span>}</span>
+                {issue && <small id={issueId}>{issue}</small>}
                 {paper.provenance === 'unknown' && <button type="button" className="text-button review-link"
                   onClick={() => setReviewId(reviewId === paper.id ? '' : paper.id)} aria-expanded={reviewId === paper.id}
                   aria-controls={reviewId === paper.id ? 'paper-review' : undefined}>Review steps</button>}
@@ -144,9 +154,10 @@ export function Library({
         </div>}
       </section>
       <aside className="surface side-panel" aria-label="Paper selection">
-        <div className="section-title"><h2>Selected papers</h2><span className="count">{selection.length} / 3</span></div>
+        <div className="section-title"><h2>Selected papers</h2>
+          <span className="count" aria-live="polite">{selection.length} / {MAX_SELECTED_PAPERS}</span></div>
         <ScopeField id="library-scope" mode={mode} onMode={onMode} />
-        <SelectedPapers selection={selection} remove={toggle} />
+        <SelectedPapers selection={selection} remove={onSelectionChange} />
         <button className="button button--primary" type="button" onClick={onAnalysis} disabled={!selection.length}>Set up analysis</button>
         {review && <div className="panel-section" id="paper-review" ref={reviewPanel} tabIndex={-1}>
           <h3>Provenance review</h3><ProvenanceReview papers={[review]} onRefresh={loadPapers} /></div>}
@@ -212,7 +223,7 @@ function RunProgress({ run, runId, error, papers, action, onRefresh, onContinue,
       {pendingReview && <div className="review-summary"><ProvenanceReview papers={awaiting} onRefresh={onRefresh} /></div>}
       <div className="progress-actions">
         {run?.can_continue && <button className="button button--primary" type="button" onClick={onContinue}
-          disabled={!!action}>{action === 'continuing' ? 'Continuing…' : 'Continue run'}</button>}
+          disabled={!!action}>{action === 'continuing' ? 'Continuing…' : run.status === 'partial' ? 'Continue assessments' : 'Continue run'}</button>}
         {run && <button className="button button--secondary" type="button" onClick={onResults}>View results</button>}
         {runId && !pendingReview && <button className="text-button" type="button" onClick={onRefresh}>Check progress</button>}
       </div>
@@ -236,7 +247,7 @@ function RunProgress({ run, runId, error, papers, action, onRefresh, onContinue,
 }
 
 export function Analysis({
-  options, setOptions, onMode, selection, toggle, run, runId, runningError, mutationError, action, onStart, onContinue, onOpen,
+  options, setOptions, onMode, selection, onSelectionChange, run, runId, runningError, mutationError, action, onStart, onContinue, onOpen,
   onRefresh, onResults, onLibrary, papers,
 }) {
   const [saved, setSaved] = useState('');
@@ -258,7 +269,7 @@ export function Analysis({
             <div className="setup-selection">
               <div className="section-title"><h3>Selected papers</h3>
                 <button type="button" className="text-button" onClick={onLibrary}>Open library</button></div>
-              <SelectedPapers selection={selection} remove={toggle} />
+              <SelectedPapers selection={selection} remove={onSelectionChange} />
             </div>
             <details className="advanced">
               <summary>Advanced settings</summary>

@@ -338,7 +338,7 @@ Ranking is deterministic and sends no model request. It starts at 50 and adds ea
 
 #### Authorized Swagger smoke test
 
-1. From `Backend`, start the API with `..venvScriptspython.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1`. Use the normal initialized database and confirm the verifier and provider quotas. [Swagger UI](http://127.0.0.1:8000/docs)
+1. From `Backend`, start the API with `.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1`. Use the normal initialized database and confirm the verifier and provider quotas. [Swagger UI](http://127.0.0.1:8000/docs)
 2. In Swagger, call `GET /api/papers?limit=100`. Select a processed `genuine` paper with a verified limitation for the first smoke. Select two reviewed independent papers when testing the comparison branch.
 3. Execute `POST /api/analysis` with the JSON above and actual paper IDs. Copy the returned run ID. Poll `GET /api/analysis/{run_id}`. If paused, check the reason and quota, then call `POST /api/analysis/{run_id}/continue` when allowed.
 4. Call `GET /api/analysis/{run_id}/results`. Inspect evidence quotations, page numbers, rank factors and assessment outcomes. If the critic fails, confirm the candidate and feasibility result remain visible.

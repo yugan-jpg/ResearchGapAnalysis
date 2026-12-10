@@ -1,106 +1,182 @@
 import { useEffect, useRef, useState } from 'react';
-import { API_CONFIG } from './config/api';
-import { listPapers, submitAnalysis, uploadPapers } from './services/apiClient';
-import { exampleAnalysis, examplePapers } from './mocks/exampleResponses';
+import { Analysis, Library } from './Workspace';
+import { Results } from './Results';
+import { DEFAULT_OPTIONS, analysisOptions, eligible, isActiveRun, isPdf, paperSelection } from './analysisState';
+import { useAnalysisRun } from './useAnalysisRun';
+import { continueAnalysis, listPapers, startAnalysis, uploadAndStartAnalysis, uploadPapers } from './services/apiClient';
 
-const SECTIONS = [
-  ['methodologies', 'Research methodologies'], ['findings', 'Key findings'], ['limitations', 'Limitations'],
-  ['contradictions', 'Contradictions & disagreements'], ['gaps', 'Potential research gaps'],
-];
-const isPdf = (file) => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-const displayStatus = (status) => ['ready', 'complete', 'completed'].includes(String(status).toLowerCase()) ? 'Ready' : status || 'Processing';
+const views = [['library', 'Paper Library'], ['analysis', 'Analysis'], ['results', 'Results']];
 
-function Citation({ citation, onOpen }) {
-  const source = citation.source || citation.paper_title || citation.filename || 'Source paper';
-  return <button className="citation" type="button" onClick={() => onOpen(citation)} aria-label={`Review citation from ${source}${citation.page ? `, page ${citation.page}` : ''}`}>{source}{citation.page ? ` · p. ${citation.page}` : ''}</button>;
-}
-
-function Alert({ message, onDismiss }) {
-  return message ? <div className={`alert ${message.kind || 'error'}`} role="alert"><span>{message.text}</span><button type="button" onClick={onDismiss} aria-label="Dismiss message">×</button></div> : null;
+function currentView() {
+  const route = window.location.hash.slice(1);
+  if (views.some(([key]) => key === route)) return route;
+  return !route && new URLSearchParams(window.location.search).has('run') ? 'results' : 'library';
 }
 
 export default function App() {
-  const fileInput = useRef(null);
+  const [view, setView] = useState(currentView);
   const [papers, setPapers] = useState([]);
-  const [question, setQuestion] = useState('');
-  const [analysis, setAnalysis] = useState(null);
+  const [total, setTotal] = useState(0);
+  const [loadedThrough, setLoadedThrough] = useState(0);
+  const [libraryError, setLibraryError] = useState('');
+  const [libraryLoading, setLibraryLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [loadingPapers, setLoadingPapers] = useState(false);
-  const [analysing, setAnalysing] = useState(false);
-  const [alert, setAlert] = useState(null);
-  const [citation, setCitation] = useState(null);
-  const [isExample, setIsExample] = useState(false);
-  const hasLoadedLibrary = useRef(false);
+  const [uploadMessage, setUploadMessage] = useState(null);
+  const [selected, setSelected] = useState([]);
+  const [options, setOptions] = useState(DEFAULT_OPTIONS);
+  const [action, setAction] = useState('');
+  const [mutationError, setMutationError] = useState('');
+  const run = useAnalysisRun(view === 'results');
+  const libraryRequest = useRef(null);
+  const mutation = useRef(false);
+  const uploadingFiles = useRef(false);
+  const workspace = useRef(null);
 
-  const refreshLibrary = async () => {
-    setLoadingPapers(true); setAlert(null);
-    try { setPapers(await listPapers()); setIsExample(false); } catch (error) { setAlert({ kind: 'error', text: error.message }); } finally { setLoadingPapers(false); }
-  };
+  function navigate(next) {
+    if (window.location.hash !== '#' + next) window.location.hash = next;
+    setView(next);
+  }
+
+  async function loadLibrary(skip = 0) {
+    libraryRequest.current?.abort();
+    const controller = new AbortController();
+    libraryRequest.current = controller;
+    setLibraryLoading(true);
+    setLibraryError('');
+    try {
+      const { papers: rows, total: count } = await listPapers({ skip, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setPapers((current) => skip ? [...new Map([...current, ...rows].map((paper) => [paper.id, paper])).values()] : rows);
+      setTotal(count);
+      setLoadedThrough(skip + rows.length);
+      if (!skip) setSelected((ids) => ids.filter((id) => rows.some((paper) => paper.id === id)));
+    } catch (error) {
+      if (!controller.signal.aborted) setLibraryError(error.message);
+    } finally {
+      if (!controller.signal.aborted) setLibraryLoading(false);
+    }
+  }
 
   useEffect(() => {
-    if (hasLoadedLibrary.current) return;
-    hasLoadedLibrary.current = true;
-    refreshLibrary();
+    const initial = setTimeout(() => loadLibrary(), 0);
+    const onHash = () => setView(currentView());
+    window.addEventListener('hashchange', onHash);
+    return () => {
+      clearTimeout(initial);
+      libraryRequest.current?.abort();
+      window.removeEventListener('hashchange', onHash);
+    };
   }, []);
 
-  const chooseFiles = async (event) => {
-    const allFiles = [...event.target.files]; event.target.value = '';
-    const valid = allFiles.filter(isPdf); const invalid = allFiles.filter((file) => !isPdf(file));
-    const invalidMessage = invalid.length ? `${invalid.map((file) => file.name).join(', ')} is not a PDF and was not uploaded.` : '';
-    if (invalidMessage) setAlert({ kind: 'error', text: invalidMessage });
-    if (!valid.length) return;
-    setUploading(true); setProgress(0); if (!invalidMessage) setAlert(null);
+  const selection = selected.map((id) => papers.find((paper) => paper.id === id)).filter((paper) => eligible(paper, options.provenance_mode));
+
+  function changeMode(mode) {
+    setOptions((previous) => ({ ...previous, provenance_mode: mode }));
+    setSelected((ids) => ids.filter((id) => eligible(papers.find((paper) => paper.id === id), mode)));
+  }
+
+  function toggle(paper) {
+    setSelected((ids) => paperSelection(ids, paper, options.provenance_mode));
+  }
+
+  async function onUpload(files) {
+    if (uploadingFiles.current) return;
+    const pdfs = files.filter(isPdf);
+    if (!pdfs.length) {
+      setUploadMessage({ kind: 'error', text: 'Choose a text-based PDF.' });
+      return;
+    }
+    uploadingFiles.current = true;
+    setUploading(true);
+    setUploadMessage(null);
     try {
-      const { papers: uploaded, failures } = await uploadPapers(valid, setProgress, (paper) => {
-        setPapers((current) => [paper, ...current.filter((old) => old.id !== paper.id)]);
-      });
-      setIsExample(false);
-      if (failures.length) {
-        const failedNames = failures.map((failure) => `${failure.filename}: ${failure.error.message}`).join(' ');
-        setAlert({ kind: 'error', text: `${invalidMessage ? `${invalidMessage} ` : ''}${uploaded.length} uploaded; ${failures.length} failed. ${failedNames}` });
-      } else {
-        setAlert({ kind: invalidMessage ? 'error' : 'success', text: `${invalidMessage ? `${invalidMessage} ` : ''}${uploaded.length} paper${uploaded.length === 1 ? ' was' : 's were'} processed successfully.` });
-      }
-    } catch (error) { setAlert({ kind: 'error', text: error.message }); } finally { setUploading(false); }
-  };
+      const { papers: added, failures } = await uploadPapers(pdfs);
+      const duplicates = failures.filter(({ error }) => error.status === 409 && error.details?.detail?.paper_id);
+      const failed = failures.filter((entry) => !duplicates.includes(entry));
+      const notes = [];
+      if (added.length) notes.push(added.length === 1 ? 'One PDF uploaded and awaiting review.' : added.length + ' PDFs uploaded and awaiting review.');
+      if (duplicates.length) notes.push('Already in the library: ' + duplicates.map(({ filename }) => filename).join(', ') + '.');
+      if (files.length > pdfs.length) notes.push('Only PDF files were uploaded.');
+      notes.push(...failed.map(({ filename, error }) => filename + ' — ' + error.message));
+      setUploadMessage({ kind: failed.length ? 'error' : 'normal', text: notes.join(' ') });
+      if (added.length || duplicates.length) await loadLibrary();
+    } finally {
+      uploadingFiles.current = false;
+      setUploading(false);
+    }
+  }
 
-  const analyse = async (event) => {
-    event.preventDefault();
-    if (!question.trim()) return setAlert({ kind: 'error', text: 'Enter a research question before starting an analysis.' });
-    if (!papers.length) return setAlert({ kind: 'error', text: 'Upload or load at least one paper before starting an analysis.' });
-    setAnalysing(true); setAnalysis(null); setAlert(null);
-    try { setAnalysis(await submitAnalysis(question.trim(), papers.map((paper) => paper.id).filter(Boolean))); setIsExample(false); }
-    catch (error) { setAlert({ kind: 'error', text: error.message }); } finally { setAnalysing(false); }
-  };
+  async function onStart(file, validPdf = true) {
+    if (mutation.current || run.following || isActiveRun(run.progress)) return;
+    if (file && !validPdf) {
+      setMutationError('Choose a text-based PDF.');
+      return;
+    }
+    if (!file && !selection.length) return;
+    mutation.current = true;
+    setAction(file ? 'uploading' : 'starting');
+    setMutationError('');
+    try {
+      const request = analysisOptions(options);
+      const progress = file ? await uploadAndStartAnalysis(file, request)
+        : await startAnalysis({ ...request, paper_ids: selection.map(({ id }) => id) });
+      run.open(progress.run_id, progress);
+      if (file) void loadLibrary();
+    } catch (error) {
+      setMutationError(error.message);
+    } finally {
+      mutation.current = false;
+      setAction('');
+    }
+  }
 
-  const loadExample = () => {
-    setPapers(examplePapers); setAnalysis(exampleAnalysis); setQuestion('What gaps remain in adaptive, low-data scientific models?'); setIsExample(true);
-    setAlert({ kind: 'success', text: 'Example data loaded. It is not connected to your backend.' });
-  };
+  async function onContinue() {
+    if (mutation.current || run.following || !run.progress?.can_continue) return;
+    mutation.current = true;
+    setAction('continuing');
+    setMutationError('');
+    try {
+      await continueAnalysis(run.runId);
+      run.followContinuation(run.progress);
+    } catch (error) {
+      setMutationError(error.message);
+      if (error.status === 409 || error.status === 429) run.refresh();
+    } finally {
+      mutation.current = false;
+      setAction('');
+    }
+  }
 
-  const sections = analysis?.sections || analysis || {};
-  return <div className="app-shell">
-    <a className="skip-link" href="#main">Skip to main content</a>
-    <header className="topbar"><div className="brand"><span className="brand-mark" aria-hidden="true">R+</span><div><strong>Research+</strong><small>Explore opportunities</small></div></div></header>
-    <main id="main" className="workspace">
-      <section className="hero"><h1>Find the questions the literature has not answered.</h1><p>Upload a focused paper set, then trace research gaps back to the claims and passages that support them.</p></section>
-      <Alert message={alert} onDismiss={() => setAlert(null)} />
-      <section className="panel upload-panel" aria-labelledby="papers-heading">
-        <div className="section-heading"><div><p className="eyebrow">01 · Paper library</p><h2 id="papers-heading">Build your evidence set</h2><p>PDF papers only. Files are sent directly to your configured FastAPI backend.</p></div><div className="actions"><button className="secondary-button" type="button" onClick={loadExample}>Load example data</button><button className="secondary-button" type="button" onClick={refreshLibrary} disabled={loadingPapers}>{loadingPapers ? 'Refreshing…' : 'Refresh library'}</button></div></div>
-        <input ref={fileInput} className="visually-hidden" type="file" accept="application/pdf,.pdf" multiple onChange={chooseFiles} />
-        <button className="dropzone" type="button" onClick={() => fileInput.current?.click()} disabled={uploading}><span className="upload-icon" aria-hidden="true">↑</span><strong>{uploading ? `Uploading ${progress}%` : 'Choose PDF papers'}</strong><span>{uploading ? 'Keep this page open while files upload.' : 'Select one or more files from your computer.'}</span>{uploading && <span className="progress" aria-label={`Upload progress ${progress}%`}><i style={{ width: `${progress}%` }} /></span>}</button>
-        {papers.length ? <div className="library-list" aria-label="Uploaded papers">{papers.map((paper, index) => <article className="paper-row" key={paper.id || paper.filename || index}><div className="file-glyph" aria-hidden="true">PDF</div><div className="paper-details"><strong>{paper.title || paper.filename || 'Untitled paper'}</strong><span>{[paper.authors?.join(', '), paper.year, paper.pages ? `${paper.pages} pages` : null].filter(Boolean).join(' · ') || 'Metadata will appear here when returned by the backend.'}</span></div><span className={`status ${String(paper.status || '').toLowerCase()}`}>{displayStatus(paper.status)}</span></article>)}</div> : <div className="empty-state"><strong>Your library is empty.</strong><span>Upload PDFs, refresh a backend library, or load the clearly labelled example data.</span></div>}
-      </section>
-      <section className="panel query-panel" aria-labelledby="analysis-heading"><div><p className="eyebrow">02 · Gap analysis</p><h2 id="analysis-heading">Ask a precise research question</h2></div><form onSubmit={analyse}><label htmlFor="question">Research question or topic</label><textarea id="question" value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="For example: Where does the evidence on a method disagree, and what would resolve it?" rows="4" /><div className="query-footer"><span>{papers.length} paper{papers.length === 1 ? '' : 's'} in scope</span><button className="primary-button" type="submit" disabled={analysing || !papers.length}>{analysing ? 'Analyzing evidence…' : 'Analyze literature'}</button></div></form></section>
-      <section className="results" aria-labelledby="results-heading"><div className="results-heading"><div><p className="eyebrow">03 · Evidence report</p><h2 id="results-heading">Analysis</h2></div>{isExample && <span className="example-badge">Example data</span>}</div>
-        {analysing ? <div className="loading-state" role="status"><span className="spinner" aria-hidden="true" />Retrieving and organizing evidence…</div> : !analysis ? <div className="empty-state large"><strong>No analysis yet.</strong><span>Ask a question after adding papers to generate an evidence-grounded report.</span></div> : <>
-          {analysis.evidence_sufficient === false && <div className="notice" role="status"><strong>Evidence may be insufficient.</strong> {analysis.insufficiency_reason || 'The retrieved passages do not support a confident conclusion. Consider adding more relevant papers or narrowing the question.'}</div>}
-          {analysis.answer && <div className="summary"><p className="eyebrow">Synthesis</p><p>{analysis.answer}</p></div>}
-          <div className="analysis-grid">{SECTIONS.map(([key, title]) => <article className="analysis-card" key={key}><h3>{title}</h3>{sections[key]?.length ? <ol>{sections[key].map((item, index) => <li key={item.id || index}><p>{item.claim || item.text || String(item)}</p>{item.citations?.length ? <div className="citations">{item.citations.map((source, sourceIndex) => <Citation key={source.id || sourceIndex} citation={source} onOpen={setCitation} />)}</div> : <span className="no-citation">No source location supplied</span>}</li>)}</ol> : <p className="muted">No evidence was returned for this section.</p>}</article>)}</div>
-        </>}
-      </section>
+  function checkProgress() {
+    setMutationError('');
+    run.refresh();
+    if (run.progress?.status === 'awaiting_provenance') void loadLibrary();
+  }
+
+  const activeAction = action || (run.following ? 'continuing' : '');
+
+  return <>
+    <a className="skip-link" href="#workspace" onClick={(event) => { event.preventDefault(); workspace.current?.focus(); }}>Skip to workspace</a>
+    <header className="masthead">
+      <div className="masthead-inner">
+        <a href="#library" className="wordmark" onClick={() => navigate('library')}>Research<span>+</span></a>
+        <nav aria-label="Primary navigation">{views.map(([key, title]) =>
+          <a href={'#' + key} key={key} aria-current={view === key ? 'page' : undefined}
+            onClick={() => navigate(key)}>{title}</a>)}</nav>
+      </div>
+    </header>
+    <main id="workspace" tabIndex={-1} ref={workspace} className="workspace">
+      {view === 'library' && <Library papers={papers} total={total} selection={selection} mode={options.provenance_mode}
+        onMode={changeMode} toggle={toggle} onAnalysis={() => navigate('analysis')} loadPapers={() => loadLibrary()}
+        loadMore={() => loadLibrary(loadedThrough)} loading={libraryLoading} error={libraryError} uploading={uploading}
+        uploadMessage={uploadMessage} onUpload={onUpload} />}
+      {view === 'analysis' && <Analysis options={options} setOptions={setOptions} onMode={changeMode} selection={selection} toggle={toggle}
+        run={run.progress} runId={run.runId} runningError={run.progressError} mutationError={mutationError} action={activeAction}
+        onStart={onStart} onContinue={onContinue} onOpen={(id) => { setMutationError(''); run.open(id); }} onRefresh={checkProgress}
+        onResults={() => navigate('results')} onLibrary={() => navigate('library')} papers={papers} />}
+      {view === 'results' && <Results key={run.runId} runId={run.runId} progress={run.progress} data={run.results}
+        error={run.resultsError || run.progressError} loading={run.resultLoading} papers={papers}
+        onRefresh={run.refresh} onAnalysis={() => navigate('analysis')} />}
     </main>
-    {citation && <div className="modal-backdrop" role="presentation" onMouseDown={() => setCitation(null)}><section className="citation-modal" role="dialog" aria-modal="true" aria-labelledby="citation-title" onMouseDown={(event) => event.stopPropagation()}><button className="close-button" type="button" onClick={() => setCitation(null)} aria-label="Close cited passage">×</button><p className="eyebrow">Cited evidence</p><h2 id="citation-title">{citation.source || citation.paper_title || citation.filename || 'Source paper'}</h2>{citation.page && <p className="page-label">Page {citation.page}</p>}{citation.excerpt || citation.text ? <blockquote>{citation.excerpt || citation.text}</blockquote> : <p className="muted">The backend supplied this citation without a passage excerpt.</p>}</section></div>}
-  </div>;
+  </>;
 }

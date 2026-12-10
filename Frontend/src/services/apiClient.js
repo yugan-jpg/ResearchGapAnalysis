@@ -1,17 +1,28 @@
 import { API_CONFIG, apiUrl } from '../config/api';
 
 export class ApiError extends Error {
-  constructor(message, status, details) {
+  constructor(message, status, details, retryAfter = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.details = details;
+    this.retryAfter = retryAfter;
   }
 }
 
 export function messageFromPayload(payload, fallback) {
   if (typeof payload?.detail === 'string') return payload.detail;
   if (typeof payload?.detail?.message === 'string') return payload.detail.message;
+  if (Array.isArray(payload?.detail)) return payload.detail.map(({ msg }) => msg).filter(Boolean).join(' ') || fallback;
+  const conflicts = {
+    provenance_review_required: 'A paper is awaiting provenance review.',
+    provenance_mismatch: 'Choose papers with provenance that matches this analysis.',
+    paper_not_ready: 'A selected paper is still processing.',
+    analysis_already_running: 'This analysis is already running. Check its progress.',
+    analysis_finished: 'This analysis has already finished.',
+    rate_limited: 'The provider quota is still cooling down.',
+  };
+  if (typeof payload?.detail?.code === 'string') return conflicts[payload.detail.code] || fallback;
   if (typeof payload?.message === 'string') return payload.message;
   return fallback;
 }
@@ -26,30 +37,41 @@ export function normalisePaper(paper) {
     title: paper.title || metadata.title,
     authors: paper.authors || (metadata.author ? [metadata.author] : undefined),
     pages: paper.pages || paper.total_pages,
+    provenance: paper.provenance || 'unknown',
   };
 }
 
-async function request(path, options = {}) {
+async function request(path, { signal, ...options } = {}) {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), API_CONFIG.timeoutMs);
+  const stop = () => controller.abort();
+  if (signal?.aborted) stop();
+  signal?.addEventListener('abort', stop, { once: true });
+  const timer = setTimeout(stop, API_CONFIG.timeoutMs);
   try {
     const response = await fetch(apiUrl(path), { ...options, signal: controller.signal });
     const type = response.headers.get('content-type') || '';
     const payload = type.includes('application/json') ? await response.json() : await response.text();
-    if (!response.ok) throw new ApiError(messageFromPayload(payload, `Request failed (${response.status}).`), response.status, payload);
+    if (!response.ok) {
+      const retry = response.headers.get('retry-after');
+      throw new ApiError(messageFromPayload(payload, `Request failed (${response.status}).`),
+        response.status, payload, /^\d+$/.test(retry || '') ? Number(retry) : null);
+    }
     return payload;
   } catch (error) {
-    if (error.name === 'AbortError') throw new ApiError('The request timed out. Confirm that the FastAPI service is running and try again.');
+    if (signal?.aborted) throw error;
+    if (error.name === 'AbortError') throw new ApiError('The request timed out. Check that the API is running and try again.');
     if (error instanceof ApiError) throw error;
     throw new ApiError('Could not reach the API. Confirm the backend URL and its CORS settings.');
-  } finally { window.clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
 }
 
-/** Proposed: GET /api/papers -> { papers: Paper[] } */
-export async function listPapers() {
-  const payload = await request(API_CONFIG.endpoints.papers);
-  const papers = Array.isArray(payload) ? payload : payload.papers || [];
-  return papers.map(normalisePaper);
+export async function listPapers({ skip = 0, signal } = {}) {
+  const params = new URLSearchParams({ skip, limit: 100 });
+  const payload = await request(`${API_CONFIG.endpoints.papers}?${params}`, { signal });
+  return { ...payload, papers: payload.papers.map(normalisePaper) };
 }
 
 function uploadOnePaper(file, onProgress) {
@@ -104,9 +126,20 @@ export async function uploadPapers(files, onProgress, onPaperUploaded) {
   return { papers, failures };
 }
 
-/** Proposed: POST /api/analysis { question, paper_ids? } -> AnalysisResponse */
-export const submitAnalysis = (question, paperIds) => request(API_CONFIG.endpoints.analysis, {
+export const startAnalysis = (input) => request(API_CONFIG.endpoints.analysis, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ question, paper_ids: paperIds.length ? paperIds : undefined }),
+  body: JSON.stringify(input),
 });
+
+export function uploadAndStartAnalysis(file, options) {
+  const form = new FormData();
+  form.append('file', file);
+  const params = new URLSearchParams(Object.entries(options).filter(([, value]) => value != null));
+  return request(`${API_CONFIG.endpoints.analysisUpload}?${params}`, { method: 'POST', body: form });
+}
+
+const runPath = (id) => `${API_CONFIG.endpoints.analysis}/${encodeURIComponent(id)}`;
+export const getProgress = (id, signal) => request(runPath(id), { signal });
+export const getResults = (id, signal) => request(`${runPath(id)}/results`, { signal });
+export const continueAnalysis = (id) => request(`${runPath(id)}/continue`, { method: 'POST' });

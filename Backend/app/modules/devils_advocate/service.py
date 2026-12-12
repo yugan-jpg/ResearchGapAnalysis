@@ -29,8 +29,8 @@ from app.modules.research_gap_analysis.limitation import select_limitation_evide
 from app.modules.research_gap_analysis.llm import structured
 from app.modules.research_gap_analysis.service import GapService
 from app.schemas.devils_advocate import (
-    CriticAssessment, CriticAssessmentList, CriticAttempt, CriticDiagnostics, CriticOutput, CriticRule, CriticV4Details,
-    EvidenceItem,
+    CriticAssessment, CriticAssessmentList, CriticAttempt, CriticDiagnostics, CriticOutput, CriticReviewDetails,
+    CriticRule, CriticV4Details, EvidenceItem,
 )
 from app.schemas.research_gaps import Assessment, GapRecord
 
@@ -59,6 +59,7 @@ class CriticInput:
     qualifier_refs: dict[str, list[str]]
     evidence: list[EvidenceItem]
     feasibility: Assessment | None
+    previous_wire_fingerprints: tuple[str, ...]
 
 
 def _premises(gap, evidence):
@@ -71,13 +72,6 @@ def _premises(gap, evidence):
     for assertion in gap.assertions:
         assertion_refs.setdefault(assertion.text, []).extend(ref for ref in assertion.evidence_refs if ref in packed)
     return premises, {key: list(dict.fromkeys(assertion_refs[text])) for key, text in premises.items() if assertion_refs.get(text)}
-
-
-def _design_sources(payload):
-    values = {"research_question": payload["research_question"],
-              "proposed_observation": payload["proposed_observation"],
-              "feasibility_method": (payload["feasibility"] or {}).get("suggested_methodology")}
-    return {key: value for key, value in values.items() if value}
 
 
 def _result_fingerprint(result, details=None):
@@ -145,10 +139,10 @@ class CriticService:
             feasibility = None
         feasibility_key = [feasibility.assessment_id, feasibility.result_fingerprint] if feasibility else None
         premises, premise_sources = _premises(gap, original)
-        key = _digest([gap_id, mode, fingerprint, [item.model_dump(mode="json") for item in original],
-                       premise_sources, qualifier_refs, publications, feasibility_key, self.config.model_dump(mode="json"),
-                       evaluator.evaluator_fingerprint(self.transport)])
-        return CriticInput(gap, fingerprint, key, premises, premise_sources, qualifier_refs, original, feasibility)
+        dependencies = [gap_id, mode, fingerprint, [item.model_dump(mode="json") for item in original],
+                        premise_sources, qualifier_refs, publications, feasibility_key, self.config.model_dump(mode="json")]
+        keys = tuple(_digest([*dependencies, identity]) for identity in evaluator.evaluator_fingerprints(self.transport))
+        return CriticInput(gap, fingerprint, keys[0], premises, premise_sources, qualifier_refs, original, feasibility, keys[1:])
 
     def _original_evidence(self, gap):
         if gap.discovery_pathway == "comparison":
@@ -216,7 +210,7 @@ class CriticService:
             "retrieval": coverage.model_dump(mode="json"),
             "context_fits": payload is not None, "feasibility_status": feasibility,
             "safe_token_budget": evaluator.safe_token_budget(self.transport),
-            "request_preflight": evaluator.request_size(self.transport, prepared.premises, payload)
+            "request_preflight": evaluator.request_size(self.transport, payload)
             if payload is not None and coverage.status != "failed" else None,
             "selected_claims": [item.model_dump(mode="json", include={"reference", "paper_id", "claim_id",
                                                                       "chunk_id", "page_number"})
@@ -327,8 +321,7 @@ class CriticService:
                 publications = self._current_publications(prepared, evidence)
                 stage = "provider_request"
                 diagnostics.response_format = self.settings.critic_response_format
-                instructions, response_format = evaluator.request_contract(prepared.premises)
-                anchors = _design_sources(payload)
+                instructions, response_format = evaluator.request_contract()
                 qualifiers = {item["reference"]: item["qualifier_refs"] for item in payload["evidence"] if item.get("qualifier_refs")}
                 prompt_aliases = contract.prompt_alias_kinds(payload)
 
@@ -336,9 +329,8 @@ class CriticService:
 
                 def validate(output):
                     nonlocal resolved
-                    resolved = contract.resolve(output, evidence, prepared.premises, coverage,
-                                                premise_sources=prepared.premise_sources, qualifier_refs=qualifiers,
-                                                publication_groups=publications, design_sources=anchors,
+                    resolved = contract.resolve(output, evidence, qualifier_refs=qualifiers,
+                                                publication_groups=publications,
                                                 prompt_aliases=prompt_aliases)
 
                 structured(
@@ -347,9 +339,9 @@ class CriticService:
                     assessment_name="devil's advocate assessment", json_mode=diagnostics.response_format == "json_object",
                     compact_payload=True,
                     response_format=response_format, on_validation_failure=record_validation,
-                    json_contract=evaluator.json_contract(response_format) if diagnostics.response_format == "json_object" else None,
+                    json_contract=evaluator.json_contract() if diagnostics.response_format == "json_object" else None,
                     parse_response=lambda raw: contract.parse_response(
-                        raw, response_format["json_schema"]["schema"], prepared.premises,
+                        raw, response_format["json_schema"]["schema"],
                         allow_output_wrapper=diagnostics.response_format == "json_object"),
                     on_contract_failure=record_contract,
                     completion_options={"max_completion_tokens": self.settings.critic_max_completion_tokens,
@@ -437,7 +429,7 @@ class CriticService:
         if not assessment.current:
             return assessment
         publications = (assessment.contract_details.publication_groups
-                        if isinstance(assessment.contract_details, CriticV4Details) else None)
+                        if isinstance(assessment.contract_details, (CriticReviewDetails, CriticV4Details)) else None)
         if (record.get("result_fingerprint") != _result_fingerprint(assessment.result, assessment.contract_details)
             or assessment.assessment_fingerprint != _assessment_fingerprint(
                 record["input_fingerprint"], assessment.evidence, assessment.retrieval, assessment.retrieval_config,
@@ -450,7 +442,7 @@ class CriticService:
         if self.repo.has_newer_completed(record):
             return assessment.model_copy(update={"status": "stale", "current": False,
                                                  "failure_reason": "superseded_assessment"})
-        if (prepared is not None and prepared.fingerprint == record["input_fingerprint"]
+        if (prepared is not None and record["input_fingerprint"] in (prepared.fingerprint, *prepared.previous_wire_fingerprints)
             and prepared.premises == assessment.original_premises
             and evidence_current(self.db, [item for item in assessment.evidence if item.origin == "retrieved"],
                                  assessment.provenance_mode)):

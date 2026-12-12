@@ -213,7 +213,7 @@ def bounded_payload(prepared, config, retrieved, coverage, *, transport=None, so
         if _payload_size(payload) > config.context_bytes:
             return "critic_context_budget"
         if token_budget is not None:
-            request = evaluator.request_size(transport, prepared.premises, payload)
+            request = evaluator.request_size(transport, payload)
             if request["estimated_total_tokens"] > token_budget:
                 return "critic_token_budget"
         return None

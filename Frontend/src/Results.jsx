@@ -108,13 +108,16 @@ function Feasibility({ data, showEvidence }) {
 
 function Critique({ data, record, showEvidence }) {
   const finding = data.verdict_reason;
+  const advisory = Array.isArray(data.concerns);
+  const verdict = advisory && data.verdict === 'supported' ? 'worth_exploring' : data.verdict;
   const judgments = [
     ['Evidence sufficiency', data.evidence_sufficiency], ['Corpus novelty', data.novelty], ['Scientific significance', data.scientific_significance],
   ].filter(([, value]) => value);
   return <>
-    <div className="assessment-summary"><Status value={data.verdict} />
+    <div className="assessment-summary"><Status value={verdict} />
       <p>{finding?.rationale}</p><EvidenceLinks refs={finding?.evidence_refs} source="critic" showEvidence={showEvidence} />
       {record.retrieval && <p className="muted small">Search coverage: {label(record.retrieval.status)}</p>}
+      {advisory && <p className="muted small">Novelty remains unverified.</p>}
     </div>
     {!!judgments.length && <ul className="judgment-list">
       {judgments.map(([name, item]) => <li key={name}><div><strong>{name}</strong><Status value={item.status} /></div>
@@ -126,7 +129,7 @@ function Critique({ data, record, showEvidence }) {
         <p>{item.rationale}</p><EvidenceLinks refs={item.evidence_refs} source="critic" showEvidence={showEvidence} />
       </li>)}</ul>
     </details>}
-    {[['Material objections', data.material_objections], ['Unresolved concerns', data.unresolved_concerns],
+    {[['Concerns', data.concerns], ['Material objections', data.material_objections], ['Unresolved concerns', data.unresolved_concerns],
       ['Alternative explanations', data.alternative_explanations], ['Feasibility objections', data.feasibility_objections]]
       .filter(([, items]) => items?.length).map(([name, items]) => <div className="inspector-section" key={name}>
         <h4>{name}</h4><ul className="reading-list">{items.map((item, index) => <li key={index}>{item.rationale}

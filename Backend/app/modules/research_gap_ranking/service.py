@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping
 
 from app.modules.feasibility_checker.service import candidate_fingerprint
-from app.schemas.devils_advocate import CriticAssessment
+from app.schemas.devils_advocate import CriticAssessment, CriticReviewResult
 from app.schemas.ranking import RankedGap, RankingFactor
 from app.schemas.research_gaps import Assessment, EvidenceCitation, GapRecord, Mode, TrustedClaimCitation
 
@@ -99,6 +99,18 @@ def _critic_factors(assessment, state):
 
     result = assessment.result
     evidence = {item.reference for item in assessment.evidence if item.kind == "trusted_claim"}
+    if isinstance(result, CriticReviewResult):
+        value, reason = {
+            "supported": (0.65, "The reviewer recommends exploring the question."),
+            "requires_revision": (0.35, "The reviewer recommends revising the question."),
+            "insufficient_evidence": (None, "The reviewer found too little evidence for a recommendation."),
+        }[result.verdict]
+        return [
+            _factor("scientific_significance", "Scientific significance has no separate assessment."),
+            _factor("corpus_novelty", "Novelty remains unverified in the indexed evidence."),
+            _factor("critic", reason, value=value, refs=_known_refs(result.verdict_reason.evidence_refs, evidence),
+                    citation_source="critic"),
+        ]
     significance = result.scientific_significance
     value, reason = {
         "meaningful_uncertainty": (0.85, "The critic identified meaningful scientific uncertainty."),

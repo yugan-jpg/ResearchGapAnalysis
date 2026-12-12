@@ -7,7 +7,7 @@ from app.modules.feasibility_checker.service import FeasibilityService
 from app.modules.research_gap_analysis.service import GapService
 from app.modules.research_gap_ranking.service import BASE_SCORE, rank_gaps
 from app.schemas.research_gaps import ClaimReference
-from test_devils_advocate import CriticClient, comparison_gap, response_for, retrieved_study, setup
+from test_devils_advocate import CriticClient, comparison_gap, historical_result, response_for, retrieved_study, setup
 from test_research_gaps import (
     FakeClient, SAMPLING_CLAIMS, feasibility, generate_limitation, insert_trusted_study, limitation_proposal,
 )
@@ -27,7 +27,7 @@ def test_critic_execution_failure_stays_neutral_while_valid_verdicts_adjust_scor
     gap = GapService(db, settings).get(gap.gap_id, "genuine")
     retrieved_study(db, search)
     positive, _ = CriticService(db, settings, CriticClient(), search).assess(gap.gap_id, "genuine")
-    negative_client = CriticClient(lambda payload: response_for(payload, "rejected"))
+    negative_client = CriticClient(lambda payload: response_for(payload, "requires_revision"))
     negative, _ = CriticService(db, settings, negative_client, search).assess(
         gap.gap_id, "genuine", reevaluate_from=positive.assessment_id,
     )
@@ -39,17 +39,23 @@ def test_critic_execution_failure_stays_neutral_while_valid_verdicts_adjust_scor
     assert _factors(failed_row)["critic"].state == "unavailable"
     assert _factors(failed_row)["critic"].score_adjustment == 0
     assert _factors(negative_row)["critic"].score_adjustment < 0
-    assert _factors(negative_row)["scientific_significance"].value < _factors(positive_row)["scientific_significance"].value
+    for row in (positive_row, negative_row):
+        assert _factors(row)["scientific_significance"].value is None
+        assert _factors(row)["corpus_novelty"].value is None
     assert positive_row.interpretation_status == "unverified"
     assert negative_row.critic_assessment_id == negative.assessment_id
 
-    critic_factor = _factors(negative_row)["corpus_novelty"]
+    critic_factor = _factors(negative_row)["critic"]
     assert critic_factor.citation_source == "critic" and critic_factor.evidence_refs
     cited = {item.reference: item for item in negative.evidence}
     for ref in critic_factor.evidence_refs:
         evidence = cited[ref]
         chunk = db.paper_chunks.find_one({"chunk_id": evidence.chunk_id, "paper_id": evidence.paper_id})
         assert chunk["page_number"] == evidence.page_number and evidence.quote in chunk["text"]
+    legacy = positive.model_copy(update={"result": historical_result(positive)})
+    historic_factors = _factors(_rank(gap, critic=legacy))
+    assert historic_factors["scientific_significance"].value == 0.85
+    assert historic_factors["corpus_novelty"].value == 0.50
 
 
 def test_feasibility_barriers_differ_from_missing_and_stale_assessments(setup):

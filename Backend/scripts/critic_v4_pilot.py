@@ -1,4 +1,4 @@
-"""Size one synthetic V4 control or run its separately approved single provider dispatch."""
+"""Size a synthetic advisory review or run one separately approved provider dispatch."""
 
 import argparse
 import json
@@ -12,7 +12,6 @@ from app.core.config import get_settings
 from app.modules.claim_extraction.errors import ClaimExtractionError
 from app.modules.claim_extraction.llm_client import QwenClaimClient
 from app.modules.devils_advocate import contract, evaluator
-from app.modules.devils_advocate.service import _design_sources
 from app.modules.research_gap_analysis.jobs import failure_reason
 from app.modules.research_gap_analysis.llm import structured
 from app.schemas.devils_advocate import CriticOutput
@@ -29,7 +28,7 @@ def _show_synthetic_message(raw, api_key):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=("supported", "rejected", "insufficient_evidence"))
+    parser.add_argument("case", choices=("supported", "requires_revision", "insufficient_evidence"))
     parser.add_argument("--dispatch-synthetic", action="store_true", help="Use one live request after explicit pilot approval.")
     parser.add_argument("--strict-schema-comparison", action="store_true",
                         help="Select strict JSON Schema for the supported fixture. Live use also requires --dispatch-synthetic.")
@@ -46,12 +45,12 @@ def main(argv=None):
         if args.case != "supported" or settings.critic_max_completion_tokens != 4096:
             parser.error("The strict comparison requires the supported fixture and a 4096-token completion reserve.")
         settings = settings.model_copy(update={"critic_response_format": "json_schema"})
-    payload, evidence, coverage, premises, premise_sources, qualifiers, _ = synthetic_control(args.case)
+    payload, evidence, _, _, _, qualifiers, _ = synthetic_control(args.case)
     if args.dispatch_synthetic and (
         payload["provenance_mode"] != "synthetic" or any(not item.paper_id.startswith("synthetic-") for item in evidence)
     ):
         parser.error("Pilot dispatch requires the isolated synthetic fixture.")
-    sizing = evaluator.request_size(settings, premises, payload)
+    sizing = evaluator.request_size(settings, payload)
     print(json.dumps({"case": args.case, "provenance_mode": payload["provenance_mode"], **sizing}), flush=True)
     if not args.dispatch_synthetic:
         return 0
@@ -63,7 +62,7 @@ def main(argv=None):
     if args.available_tokens is None or args.available_tokens < sizing["estimated_total_tokens"]:
         parser.error("Verified quota headroom must cover the full preflight estimate.")
 
-    instructions, response_format = evaluator.request_contract(premises)
+    instructions, response_format = evaluator.request_contract()
     schema = response_format["json_schema"]["schema"]
     usage = []
     diagnostics = {}
@@ -72,9 +71,9 @@ def main(argv=None):
     def validate(output):
         nonlocal resolved
         resolved = contract.resolve(
-            output, evidence, premises, coverage, premise_sources=premise_sources, qualifier_refs=qualifiers,
+            output, evidence, qualifier_refs=qualifiers,
             publication_groups=[[paper] for paper in sorted({item.paper_id for item in evidence})],
-            design_sources=_design_sources(payload), prompt_aliases=contract.prompt_alias_kinds(payload),
+            prompt_aliases=contract.prompt_alias_kinds(payload),
         )
 
     def record_validation(rule, location):
@@ -91,7 +90,7 @@ def main(argv=None):
     def parse_response(raw):
         if args.show_synthetic_output:
             _show_synthetic_message(raw, settings.llm_api_key.get_secret_value())
-        return contract.parse_response(raw, schema, premises, allow_output_wrapper=json_mode)
+        return contract.parse_response(raw, schema, allow_output_wrapper=json_mode)
 
     try:
         evaluator.validate_provider(settings)
@@ -99,7 +98,7 @@ def main(argv=None):
             QwenClaimClient(settings), settings, CriticOutput, "gap_critique", instructions, payload, validate,
             assessment_timeout_seconds=settings.llm_timeout_seconds, assessment_name="synthetic critic pilot",
             json_mode=json_mode, response_format=response_format, compact_payload=True,
-            json_contract=evaluator.json_contract(response_format) if json_mode else None,
+            json_contract=evaluator.json_contract() if json_mode else None,
             parse_response=parse_response,
             on_validation_failure=record_validation, on_contract_failure=record_contract,
             completion_options={"max_completion_tokens": settings.critic_max_completion_tokens,

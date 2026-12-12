@@ -289,16 +289,15 @@ To deliberately run a successor of an existing assessment, send the same POST wi
 
 The successor is tied to the requested predecessor and the current inputs. Repeating that pair reuses its existing revision, including recorded failures. For the same inputs, explicitly selecting an expired processing assessment reclaims that assessment ID and lease. If the inputs changed, the request creates or reuses a successor linked to the prior ID. A live lease can return HTTP 409. Use `X-Assessment-ID` and `X-Assessment-Reused` to confirm whether the request used a new evaluation.
 
-Read `GET /api/research-gaps/{gap_id}/devils-advocate/assessments/{assessment_id}?provenance_mode=genuine`. Confirm `prompt_version: devils-advocate-v4` and, on completion, `contract_details.version: critic-contract-v4` and `verdict_policy_version: critic-verdict-v1`. A single provider response supplies premise statuses, cited-source roles, scoped issues and scientific judgments. The backend derives the verdict and resolves exact citations. Review the verdict alongside retrieval coverage, source quotations, qualifier links and publication groups. `diagnostics.attempts` records estimated and provider-reported usage separately. Failures can include the attempted `response_format`, `structural_failure`, a sanitized `output_field`, bounded violations and quota diagnostics.
+Read `GET /api/research-gaps/{gap_id}/devils-advocate/assessments/{assessment_id}?provenance_mode=genuine`. New assessments use `devils-advocate-review-v1` and completed records include `contract_details.version: critic-review-v1`. The response contains a short advisory recommendation, concerns and suggested improvements. Summary and concern citations resolve to exact quotations from the supplied trusted claims. Review those quotations, their qualifiers, and actual search coverage before using the recommendation. A recommendation to explore leaves novelty unverified. `diagnostics.attempts` records estimated and provider-reported usage separately. Failures can include the response mode, sanitized field paths, bounded alias violations and quota diagnostics.
 
-**Synthetic smoke test.** After approval, run one `supported` fixture before the genuine request. The runner uses isolated fixture evidence and prints the synthetic assistant message only when explicitly requested.
+**Offline sizing.** The synthetic runner uses isolated fixture evidence and defaults to sizing without dispatch.
 
 ```powershell
-$safeTokens = [int](Read-Host 'Verified safe token headroom')
-.\.venv\Scripts\python.exe scripts\critic_v4_pilot.py supported --dispatch-synthetic --available-tokens $safeTokens --show-synthetic-output
+.\.venv\Scripts\python.exe scripts\critic_v4_pilot.py supported
 ```
 
-Expect `supported` and contextual partial overlap for the synthetic control. On the genuine case, verify citations, qualifiers and scope. An evidence-backed abstention can be a completed assessment. For future orchestration, retain prior-stage results and record the critic's `status`, `failure_reason` and diagnostics. Only completed, current assessments supply a scientific verdict.
+On the genuine case, verify whether the cited evidence supports the concern at the stated scope and whether the proposed improvements address it. Insufficient evidence can be a completed advisory review. The pipeline preserves earlier results if the reviewer fails. New reviews affect only the critic ranking factor. Historical assessments retain their existing fields and ranking behavior.
 
 Historical assessments remain readable, with response redaction when original source provenance is no longer eligible. `retrieval_config.embedding_readiness_timeout_seconds` is null for assessments created before the independent budget was recorded. This validation protocol has to be exercised in the intended live environment before operational readiness can be established.
 

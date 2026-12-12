@@ -144,6 +144,8 @@ class EvidenceAttribution(BaseModel):
 
 
 class CriticResult(BaseModel):
+    """Historical scientific assessments."""
+
     model_config = ConfigDict(extra="forbid")
     verdict: Verdict
     verdict_reason: CriticStatement
@@ -161,12 +163,28 @@ class CriticResult(BaseModel):
     counterevidence_refs: list[Identifier] = Field(max_length=40)
 
 
-class PremiseJudgment(BaseModel):
+class ReviewNote(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    material: StrictBool
-    status: Literal["supported", "refuted", "unresolved"]
     rationale: CriticText
-    refs: RefList
+    refs: RefList = Field(default_factory=list)
+
+
+class CriticOutput(BaseModel):
+    """Evidence-linked advisory review returned by the provider."""
+
+    model_config = ConfigDict(extra="forbid")
+    recommendation: Literal["worth_exploring", "revise", "insufficient_evidence"]
+    summary: ReviewNote
+    concerns: list[ReviewNote] = Field(min_length=1, max_length=6)
+    improvements: list[CriticText] = Field(min_length=1, max_length=6)
+
+
+class CriticReviewResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verdict: Literal["supported", "requires_revision", "insufficient_evidence"]
+    verdict_reason: CriticStatement
+    concerns: list[CriticStatement] = Field(min_length=1, max_length=6)
+    recommended_revisions: list[CriticText] = Field(min_length=1, max_length=6)
 
 
 class DesignMismatch(BaseModel):
@@ -213,16 +231,23 @@ class CriticDesign(BaseModel):
     requirement: CriticText
 
 
-class CriticIssue(BaseModel):
+IssueKind = Literal["counterevidence", "prior_work", "design", "blocker", "alternative"]
+IssueImpact = Literal["decisive", "repairable", "unresolved", "context"]
+
+
+class _CriticIssueFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["counterevidence", "prior_work", "design", "blocker", "alternative"]
-    impact: Literal["decisive", "repairable", "unresolved", "context"]
+    kind: IssueKind
     rationale: CriticText
-    refs: RefList
     premise: Identifier | None = None
     scope: Literal["same_scope", "partially_overlapping"] | None = None
     action: CriticText | None = None
     design: CriticDesign | None = None
+
+
+class CriticIssue(_CriticIssueFields):
+    impact: IssueImpact
+    refs: RefList
 
 
 class CriticJudgment(BaseModel):
@@ -237,17 +262,6 @@ class CriticMethodology(BaseModel):
     model_config = ConfigDict(extra="forbid")
     rationale: CriticText
     refs: RefList
-
-
-class CriticOutput(BaseModel):
-    """Scientific judgments returned by the provider in one response."""
-
-    model_config = ConfigDict(extra="forbid")
-    premises: dict[str, PremiseJudgment] = Field(min_length=1, max_length=32)
-    sources: list[EvidenceAttribution] = Field(max_length=40)
-    issues: list[CriticIssue] = Field(max_length=8)
-    judgment: CriticJudgment
-    methodology: CriticMethodology | None = None
 
 
 class CriticContractDetails(BaseModel):
@@ -278,8 +292,17 @@ class CriticV4Details(BaseModel):
     methodology: CriticMethodology | None = None
 
 
+CRITIC_REVIEW_VERSION = "critic-review-v1"
+
+
+class CriticReviewDetails(BaseModel):
+    version: Literal["critic-review-v1"] = CRITIC_REVIEW_VERSION
+    qualifier_refs: dict[str, list[str]]
+    publication_groups: list[list[Identifier]]
+
+
 CriticRule = Literal[
-    "source_attribution", "premise_coverage", "incomplete_novelty_search", "invalid_novelty_citations",
+    "source_attribution", "source_role_conflict", "premise_coverage", "incomplete_novelty_search", "invalid_novelty_citations",
     "invalid_evidence_reference", "objection_basis", "uncited_premise_verdict", "unlisted_refutation",
     "novelty_without_primary_evidence", "unsupported_positive_verdict", "revision_without_action",
     "rejection_without_objection", "novelty_scope", "objection_link", "design_mismatch", "abstention_blocker",
@@ -304,6 +327,7 @@ class CriticUnexpectedAlias(BaseModel):
 class CriticViolation(BaseModel):
     rule: CriticRule
     field: str
+    issue_kind: IssueKind | None = None
     missing_aliases: list[str] = Field(default_factory=list, max_length=40)
     unexpected_reference_count: int | None = None
     unexpected_aliases: list[CriticUnexpectedAlias] = Field(default_factory=list, max_length=MAX_DIAGNOSTIC_ALIASES)
@@ -352,8 +376,8 @@ class CriticAssessment(BaseModel):
     current: bool = False
     failure_reason: str | None = None
     retry_after_seconds: int | None = Field(default=None, ge=0)
-    result: CriticResult | None = None
-    contract_details: CriticContractDetails | CriticV4Details | None = None
+    result: CriticReviewResult | CriticResult | None = None
+    contract_details: CriticReviewDetails | CriticContractDetails | CriticV4Details | None = None
     original_premises: dict[str, str]
     evidence: list[EvidenceItem] = Field(default_factory=list)
     retrieval_config: RetrievalConfig

@@ -8,7 +8,7 @@ from pymongo.errors import DuplicateKeyError
 from app.modules.claim_extraction.llm_client import QwenClaimClient, strict_response_format
 from app.modules.contradiction_detection.repository import _digest
 from app.modules.research_gap_analysis.budget import pack_generation_context
-from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, select_evidence
+from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, comparison_gap_bases, select_evidence
 from app.modules.research_gap_analysis.jobs import acquire, failure_reason, finish
 from app.modules.research_gap_analysis import limitation
 from app.modules.research_gap_analysis.llm import (DuplicateCandidates, SCIENTIFIC_GROUNDING, ScientificValidationError,
@@ -16,7 +16,7 @@ from app.modules.research_gap_analysis.llm import (DuplicateCandidates, SCIENTIF
 from app.schemas.research_gaps import ClaimReference, GapRecord, ProposedGaps, ProposedLimitationGaps
 
 logger = logging.getLogger("uvicorn.error").getChild("research_gaps")
-PROMPT_VERSION = "gap-generation-v4"
+PROMPT_VERSION = "gap-generation-v5"
 NOVELTY = "A candidate question within the supplied corpus; novelty and scientific validity are not established."
 LIMITATION_NOVELTY = "This candidate is scoped to the supplied sources. Novelty has not been evaluated."
 INSTRUCTIONS = """Identify potential, unresolved research questions grounded in the supplied comparisons.
@@ -27,10 +27,14 @@ ask whether the difference reproduces under the shared conditions or what could 
 Use direct_contradiction as the basis and cite both findings, even when mismatch_types is empty.
 An unexplained discrepancy is sufficient to propose a question; do not invent its cause.
 Novelty is not a prerequisite for proposing a candidate. Do not infer novelty or absence of research.
-Return zero candidates if no meaningful unresolved question is supported. Ordinary agreement or
-contextual differences alone do not qualify. Differences in methods or populations are not inherently
-weaknesses. Use documented_limitation only for a claim labeled limitation, uncertainty, or
-future_research; use supported_mismatch only for an explicit mismatch. Include both claims of every
+Use supported_mismatch for a verified claim_scope, evidence_method, population_context or cross_field
+mismatch, or a partial contradiction. Identify the shared scientific question or construct, the specific
+unresolved inference, and evidence that could resolve it. Keep different measures, populations and
+disciplines distinct. Do not infer conflicting results, a causal explanation or generalizability from
+differences in scope. A mismatch label alone is not a reason to propose a gap. Return zero candidates
+if the papers are unrelated or the difference is ordinary, explained, or has no meaningful unresolved
+implication. Use documented_limitation only for a claim labeled limitation, uncertainty, or
+future_research. Include both claims of every
 selected comparison as supporting or qualifying evidence. Verification context helps interpret
 the claims; cite only supplied claim reference IDs and do not invent identifiers or quotations.
 For each candidate, include at least one assertion with at least one evidence reference per assertion,
@@ -69,8 +73,7 @@ def _limitation_fields(proposed, refs):
 def _validate(payload, refs, result, maximum):
     if len(result.candidates) > maximum:
         raise ScientificValidationError("comparison_candidate_limit", "Stay within maximum_candidates.")
-    comparisons = {c["comparison_id"]: c for c in payload["comparisons"]}
-    source_categories = {s["reference"]: s["category"] for c in payload["comparisons"] for s in c["sources"]}
+    bases = set().union(*(comparison_gap_bases(row, row["sources"]) for row in payload["comparisons"]))
     questions = set()
     for gap in result.candidates:
         all_refs = gap.supporting_refs + gap.qualifying_refs
@@ -82,16 +85,15 @@ def _validate(payload, refs, result, maximum):
             raise ScientificValidationError("comparison_support_requires_two_papers", "Choose supporting references from two different papers.")
         if set(all_refs) != set(refs):
             raise ScientificValidationError("comparison_reference_coverage_incomplete", "Include both sides of every comparison in supporting_refs or qualifying_refs.")
-        has_limitation = any(source_categories[r] in {"limitation", "uncertainty", "future_research"} for r in all_refs)
-        if not has_limitation and not any(c["relationship"] in {"direct_contradiction", "partial_contradiction"}
-                                          for c in comparisons.values()):
+        if not bases:
             raise ScientificValidationError("comparison_unresolved_question_unsupported", "Return no candidates when the evidence shows only agreement or ordinary contextual differences.")
-        if gap.basis == "direct_contradiction" and not any(c["relationship"] == "direct_contradiction" for c in comparisons.values()):
-            raise ScientificValidationError("comparison_direct_contradiction_missing", "Use direct_contradiction only with a verified direct contradiction.")
-        if gap.basis == "supported_mismatch" and not any(c["mismatch_types"] for c in comparisons.values()):
-            raise ScientificValidationError("comparison_mismatch_missing", "Use supported_mismatch only with an explicit mismatch.")
-        if gap.basis == "documented_limitation" and not has_limitation:
-            raise ScientificValidationError("comparison_limitation_missing", "Use documented_limitation only with a trusted limitation, uncertainty, or future research claim.")
+        if gap.basis not in bases:
+            rule, guidance = {
+                "direct_contradiction": ("comparison_direct_contradiction_missing", "Cite a verified direct contradiction."),
+                "supported_mismatch": ("comparison_mismatch_missing", "Use a verified mismatch or partial contradiction."),
+                "documented_limitation": ("comparison_limitation_missing", "Cite a trusted limitation, uncertainty, or future research claim."),
+            }[gap.basis]
+            raise ScientificValidationError(rule, guidance)
         question = _normalize(gap.research_question)
         if question in questions:
             raise DuplicateCandidates("Repeated question.")

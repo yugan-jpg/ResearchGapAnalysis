@@ -243,12 +243,14 @@ class PipelineService:
             return [(paper, adapters.extract, (paper, mode, request.max_chunks_per_paper, 8)) for paper in papers]
         if stage == "structural_similarity":
             return [
-                (f"{index}-{direction}", adapters.discover, (left, right, mode, 4))
+                (f"{index}-{direction}", adapters.discover, (left, right, mode, request.max_comparisons))
                 for index, (a, b) in enumerate(combinations(ready, 2))
                 for direction, (left, right) in enumerate(((a, b), (b, a)))
             ]
         if stage == "contradiction_detection":
-            ids = _ids(collected["structural_similarity"], "comparison_ids")[:request.max_comparisons]
+            discovery = collected["structural_similarity"]
+            ids = list(dict.fromkeys([*_ids(discovery, "queued_comparison_ids"),
+                                      *_ids(discovery, "comparison_ids")]))[:request.max_comparisons]
             return [(comparison, adapters.detect, ([comparison], mode)) for comparison in ids]
         if stage == "gap_generation":
             ids = _ids(collected["contradiction_detection"], "eligible_comparison_ids")[:request.max_comparisons]

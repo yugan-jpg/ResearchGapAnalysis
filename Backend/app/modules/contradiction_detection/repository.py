@@ -24,6 +24,10 @@ def _digest(value) -> str:
     return sha256(data.encode("utf-8")).hexdigest()
 
 
+def candidate_id(candidate: Candidate) -> str:
+    return "pair:" + _digest([candidate.left.claim_id, candidate.right.claim_id])
+
+
 class ComparisonRepository:
     def __init__(self, database, settings=None):
         self.database = database
@@ -34,7 +38,7 @@ class ComparisonRepository:
         if candidate.left.claim_id >= candidate.right.claim_id:
             raise ValueError("Comparison sources must be distinct and in canonical claim order.")
         data = candidate.model_dump(mode="json")
-        pair_id = "pair:" + _digest([candidate.left.claim_id, candidate.right.claim_id])
+        pair_id = candidate_id(candidate)
         # Cache the scientific inputs and attribution, independent of ANN rank
         # or insignificant floating point variation in the cosine score.
         key = _digest([1, data["left"], data["right"], data["structural_signals"],

@@ -35,7 +35,7 @@ def source(ref, paper, quote, *, chunk="bench", kind="trusted_claim", origin="or
                         **(trust if kind == "trusted_claim" else {}), **fields)
 
 
-def synthetic_control(verdict):
+def synthetic_control(verdict, *, debate=False):
     """Provide a scoped question, original context and one observational result."""
     original = source("L1", "synthetic-bench",
                       "We observed calibration drift in spring bench tests with a stable supply and one instrument type.")
@@ -66,7 +66,8 @@ def synthetic_control(verdict):
                           primary_category=GapCategory.methodological, limitation_analysis=None)
     prepared = SimpleNamespace(gap=gap, evidence=[original, review, qualifier], premises=premises, premise_sources=links,
                                qualifier_refs=qualifiers, feasibility=None)
-    payload, packed, search, _ = bounded_payload(prepared, SimpleNamespace(context_bytes=14000), [field], coverage(status, 0))
+    payload, packed, search, _ = bounded_payload(prepared, SimpleNamespace(context_bytes=14000), [field],
+                                                 coverage(status, 0), debate=debate)
 
     output = response_for(payload, verdict)
     if verdict == "requires_revision":

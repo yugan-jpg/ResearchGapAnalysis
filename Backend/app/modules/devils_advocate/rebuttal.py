@@ -2,6 +2,7 @@
 
 from app.modules.claim_extraction.llm_client import request_token_estimate, structured_payload
 from app.modules.contradiction_detection.repository import _digest
+from app.modules.devils_advocate.context import publication_roster
 from app.modules.devils_advocate.evaluator import json_contract, safe_token_budget
 from app.modules.research_gap_analysis.evidence import _payload_size
 from app.modules.research_gap_analysis.llm import structured_messages
@@ -20,7 +21,7 @@ _CONTEXTUAL_INSTRUCTIONS = _PREVIOUS_INSTRUCTIONS.replace(
     "In refs cite evidence[].reference or qualifier_passages keys. Qualifiers give context, not verified findings.",
 )
 
-INSTRUCTIONS = _CONTEXTUAL_INSTRUCTIONS.replace(
+_SUMMARY_INSTRUCTIONS = _CONTEXTUAL_INSTRUCTIONS.replace(
     "Give an advisory recommendation and a short summary.\n"
     "Return one JSON object with recommendation, summary, concerns (your responses), and improvements.",
     'Correct misattributed evidence and distinguish absent data from unknown availability.\n'
@@ -28,6 +29,15 @@ INSTRUCTIONS = _CONTEXTUAL_INSTRUCTIONS.replace(
     'shape for each entry in "concerns". Put citation aliases in "refs". Include "recommendation" and "improvements" '
     '(an array of strings).',
 )
+
+INSTRUCTIONS = _SUMMARY_INSTRUCTIONS.replace(
+    "Acknowledge its strongest valid concerns, challenge unsupported inferences, and propose concrete improvements. Address the\n"
+    "objections in two to four short notes.",
+    "Read publications, evidence and qualifier_passages first. Independently check Qwen's material objections against "
+    "the cited paper and exact passage. Correct wrong attributions and interpretations. A retrieved ref may be from "
+    "the candidate paper. Explain what holds up and why, and give concrete improvements in two to four short notes.",
+).replace("Correct misattributed evidence and distinguish absent data from unknown availability.",
+          "Distinguish absent data from unknown availability.")
 
 
 def provider_settings(settings):
@@ -57,7 +67,8 @@ def fingerprints(settings):
     transport = [MODEL, completion_options(settings), settings.llm_api_url, settings.llm_api_auth_header,
                  settings.llm_api_auth_prefix, settings.llm_timeout_seconds, settings.llm_tokens_per_minute,
                  settings.llm_requests_per_minute, settings.groq_rate_safety_fraction, settings.groq_max_throttle_wait_seconds]
-    return tuple(_digest([prompt, *transport]) for prompt in (INSTRUCTIONS, _CONTEXTUAL_INSTRUCTIONS, _PREVIOUS_INSTRUCTIONS))
+    return tuple(_digest([prompt, *transport])
+                 for prompt in (INSTRUCTIONS, _SUMMARY_INSTRUCTIONS, _CONTEXTUAL_INSTRUCTIONS, _PREVIOUS_INSTRUCTIONS))
 
 
 def request_size(settings, payload):
@@ -84,9 +95,10 @@ def pack(settings, payload, review):
         packed["preliminary_feasibility"] = {key: payload["feasibility"][key]
             for key in ("classification", "suggested_methodology", "unknown_requirements")
             if payload["feasibility"].get(key)}
-    packed["initial_review"] = [
+    objections = [
         {"rationale": note.rationale, "refs": [*note.evidence_refs, *note.context_refs]} for note in notes
     ]
+    labels = {alias: paper["label"] for alias, paper in payload.get("publications", {}).items()}
     contexts = payload.get("source_excerpts", {})
 
     def fit(admitted):
@@ -97,6 +109,9 @@ def pack(settings, payload, review):
             packed["source_excerpts"] = excerpts
         else:
             packed.pop("source_excerpts", None)
+        if labels:
+            packed["publications"] = publication_roster(labels, packed["evidence"], packed.get("qualifier_passages", {}))
+        packed["initial_review"] = objections
         omitted = len(rows) - len(admitted)
         packed["retrieval_coverage"] = dict(payload["retrieval_coverage"])
         if omitted:
@@ -107,6 +122,8 @@ def pack(settings, payload, review):
         return fits, sizing, omitted
 
     fits, sizing, omitted = fit(rows)
+    if not fits and packed.pop("preliminary_feasibility", None):
+        fits, sizing, omitted = fit(rows)
     if fits:
         return packed, sizing, omitted
     fits, sizing, omitted = fit(required)

@@ -129,7 +129,7 @@ def test_all_categories_and_direct_contradiction_without_mismatch(setup, categor
 @pytest.mark.parametrize("mismatch", ["claim_scope", "evidence_method", "population_context", "cross_field"])
 def test_all_mismatch_types_are_distinct_from_categories(setup, mismatch):
     db, settings, _ = setup
-    cid = add_comparison(db, settings, mismatch, relationship="contextual_differences", mismatches=[mismatch], limitation=True)
+    cid = add_comparison(db, settings, mismatch, relationship="contextual_differences", mismatches=[mismatch])
     rows, _ = GapService(db, settings, FakeClient({"candidates": [proposal("methodological", basis="supported_mismatch")]})).generate([cid], "genuine")
     assert rows[0].mismatch_types == [mismatch] and rows[0].primary_category == "methodological"
 
@@ -145,7 +145,7 @@ def test_multiple_comparisons_and_zero_candidates(setup):
     assert rows == []
 
 
-@pytest.mark.parametrize("relationship,mismatches", [("agreement", []), ("contextual_differences", ["population_context"])])
+@pytest.mark.parametrize("relationship,mismatches", [("agreement", []), ("contextual_differences", [])])
 def test_ordinary_differences_alone_cannot_generate_candidates(setup, relationship, mismatches):
     db, settings, _ = setup
     cid = add_comparison(db, settings, relationship, relationship=relationship, mismatches=mismatches)

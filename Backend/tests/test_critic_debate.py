@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -69,10 +70,17 @@ def test_debate_is_opt_in_and_persists_both_models_usage_and_the_final_ranking_i
     assert rebuttal_settings.verifier_tokens_per_minute == 7600 and rebuttal_settings.verifier_requests_per_minute == 16
     assert requests[-1]["reasoning_effort"] == "low" and requests[-1]["include_reasoning"] is False
     assert '"summary":{"rationale":"short advisory conclusion","refs":[]}' in requests[-1]["messages"][0]["content"]
+    assert "Independently check Qwen's material objections" in requests[-1]["messages"][0]["content"]
+    qwen_payload = json.loads(requests[-2]["messages"][1]["content"])
+    assert "A retrieved reference can come from the candidate paper" in requests[-2]["messages"][0]["content"]
     assert requests[-1]["max_completion_tokens"] == 2560
     packed = json.loads(requests[-1]["messages"][1]["content"])
     assert packed["initial_review"][0]["rationale"] == single["result"]["verdict_reason"]["rationale"]
     assert "paper_titles" not in packed
+    assert qwen_payload["publications"] == packed["publications"]
+    assert {ref for paper in packed["publications"].values() for ref in paper["refs"]} == {
+        row["reference"] for row in packed["evidence"]
+    }
     assert len(monitor._state) == 2 and monitor._state[("api.groq.com", rebuttal.MODEL)]["reported_tokens"] == 580
     assert api.post(path, json={"debate": True}).headers["X-Assessment-Reused"] == "true"
     assert len(requests) == 3 and service.get(single["assessment_id"], "genuine").current
@@ -143,6 +151,8 @@ def test_debate_carries_qualifying_citations_without_treating_them_as_trusted_cl
         assert "S1" in payload["initial_review"][1]["refs"]
         assert "S1" in payload["qualifier_passages"]
         assert all(row["reference"] != "S1" for row in payload["evidence"])
+        original = next(paper for paper in payload["publications"].values() if "S1" in paper["refs"])
+        assert {"L1", "S1"} <= set(original["refs"])
         output = response_for(payload, "requires_revision")
         output["summary"]["refs"] = ["S1"]
         return output
@@ -164,17 +174,20 @@ def test_debate_carries_qualifying_citations_without_treating_them_as_trusted_cl
     assert factor.evidence_refs == [] and factor.score_adjustment == -3.0
 
 
-@pytest.mark.parametrize(("debate", "contextual"), [(False, False), (True, False), (True, True)])
-def test_previous_advisory_prompt_results_remain_current(setup, monkeypatch, debate, contextual):
+@pytest.mark.parametrize(("debate", "prior_index"), [(False, 0), (True, -1), (True, -2), (True, -3)])
+def test_previous_advisory_prompt_results_remain_current(setup, monkeypatch, debate, prior_index):
     db, settings, search = setup
     gap = comparison_gap(db, settings)
     service = CriticService(db, settings, CriticClient(), search, rebuttal_client=CriticClient())
-    # Recreate a row from the earlier prompt fingerprints and serialized statement shape.
+    prepare = service._prepare
+
+    def previous(gap_id, mode, *, debate=False):
+        prepared = prepare(gap_id, mode, debate=debate)
+        return replace(prepared, fingerprint=prepared.previous_wire_fingerprints[prior_index])
+
+    # Save the same advisory shape with an earlier wire identity.
     with monkeypatch.context() as patch:
-        if not contextual:
-            patch.setattr(evaluator, "INSTRUCTIONS", evaluator._PREVIOUS_REVIEW)
-        patch.setattr(rebuttal, "INSTRUCTIONS",
-                      rebuttal._CONTEXTUAL_INSTRUCTIONS if contextual else rebuttal._PREVIOUS_INSTRUCTIONS)
+        patch.setattr(service, "_prepare", previous)
         old, _ = service.assess(gap.gap_id, "genuine", debate=debate)
     assert "context_refs" not in old.result.verdict_reason.model_dump(mode="json")
     historical = service.get(old.assessment_id, "genuine")
@@ -184,7 +197,7 @@ def test_previous_advisory_prompt_results_remain_current(setup, monkeypatch, deb
 
 
 def test_rebuttal_packing_preserves_whole_original_and_cited_passages_under_pressure():
-    payload, *_ = synthetic_control("supported")
+    payload, *_ = synthetic_control("supported", debate=True)
     row = payload["evidence"][-1]
     payload["evidence"].extend({**row, "reference": f"R{i}", "quote": "Study observation " * 68} for i in range(2, 7))
     initial = CriticReviewResult(
@@ -194,12 +207,13 @@ def test_rebuttal_packing_preserves_whole_original_and_cited_passages_under_pres
         concerns=[{"basis": "evidence", "rationale": "Only one sampling frame was observed.", "evidence_refs": ["R6"]}],
         recommended_revisions=["Clarify the sampling conditions."],
     )
-    settings = rebuttal.provider_settings(Settings(_env_file=None, critic_rebuttal_tokens_per_minute=5400))
+    settings = rebuttal.provider_settings(Settings(_env_file=None, critic_rebuttal_tokens_per_minute=5650))
     packed, size, omitted = rebuttal.pack(settings, payload, initial)
     assert 0 < omitted < 5 and size["estimated_total_tokens"] <= size["safe_token_budget"]
     assert packed["qualifier_passages"] == payload["qualifier_passages"]
     exposed = {row["reference"]: row["quote"] for row in packed["evidence"]}
     assert {"L1", "L2", "R6"} <= set(exposed)
+    assert {ref for paper in packed["publications"].values() for ref in paper["refs"]} == {*exposed, "S1"}
     assert all(exposed[row["reference"]] == row["quote"] for row in payload["evidence"] if row["reference"] in exposed)
     assert packed["retrieval_coverage"]["status"] == "incomplete"
 

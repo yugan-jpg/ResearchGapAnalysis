@@ -149,9 +149,10 @@ class CriticService:
         dependencies = [gap_id, mode, fingerprint, [item.model_dump(mode="json") for item in original],
                         premise_sources, qualifier_refs, publications, feasibility_key, self.config.model_dump(mode="json")]
         keys = tuple(_digest([*dependencies, identity]) for identity in evaluator.evaluator_fingerprints(self.transport))
-        current_rebuttal, contextual_rebuttal, original_rebuttal = rebuttal.fingerprints(self.rebuttal_transport)
-        debate_key = _digest([keys[0], current_rebuttal])
-        earlier_debates = (_digest([keys[0], contextual_rebuttal]), _digest([keys[1], original_rebuttal]))
+        current_rebuttal, summary_rebuttal, contextual_rebuttal, original_rebuttal = rebuttal.fingerprints(self.rebuttal_transport)
+        debate_key = _digest([keys[0], evaluator.DEBATE_SOURCE_GUIDANCE, current_rebuttal])
+        earlier_debates = (_digest([keys[0], summary_rebuttal]), _digest([keys[0], contextual_rebuttal]),
+                           _digest([keys[1], original_rebuttal]))
         keys = (debate_key, *keys, *earlier_debates) if debate else (*keys, debate_key, *earlier_debates)
         return CriticInput(gap, fingerprint, keys[0], premises, premise_sources, qualifier_refs, original, feasibility, keys[1:])
 
@@ -201,7 +202,7 @@ class CriticService:
                 raise EvidenceUnavailable("The critique dependencies changed.", "stale_evidence")
             return self._publications(evidence)
 
-    def _retrieve_and_pack(self, prepared):
+    def _retrieve_and_pack(self, prepared, *, debate=False):
         queries = focused_queries(prepared.gap, prepared.premises, self.config.max_queries)
         retrieved, coverage = retrieve(self.db, self.settings, self.config, prepared.gap.provenance_mode,
                                        queries, prepared.evidence, self.embedder)
@@ -210,12 +211,12 @@ class CriticService:
             texts = shared_source_texts(self.db, evidence) if coverage.status != "failed" else {}
             publications = self._publications(evidence) if len({item.paper_id for item in evidence}) > 1 else []
             return bounded_payload(prepared, self.config, retrieved, coverage, transport=self.transport,
-                                   source_texts=texts, publications=publications)
+                                   source_texts=texts, publications=publications, debate=debate)
 
-    def diagnose_retrieval(self, gap_id, mode):
+    def diagnose_retrieval(self, gap_id, mode, *, debate=False):
         """Read evidence and build the critic input without reserving or invoking a critic."""
         prepared = self._prepare(gap_id, mode)
-        payload, evidence, coverage, feasibility = self._retrieve_and_pack(prepared)
+        payload, evidence, coverage, feasibility = self._retrieve_and_pack(prepared, debate=debate)
         return {
             "gap_id": gap_id, "provenance_mode": mode, "retrieval_config": self.config.model_dump(mode="json"),
             "retrieval": coverage.model_dump(mode="json"),
@@ -249,7 +250,7 @@ class CriticService:
 
     def _generate_review(self, job, client, transport, payload, evidence, publications, diagnostics, *, second=False,
                          max_attempts=3):
-        instructions, response_format = evaluator.request_contract()
+        instructions, response_format = evaluator.request_contract(debate="publications" in payload)
         diagnostics.response_format = "json_object" if second else self.settings.critic_response_format
         json_mode = diagnostics.response_format == "json_object"
         qualifiers = {item["reference"]: item["qualifier_refs"] for item in payload["evidence"] if item.get("qualifier_refs")}
@@ -370,7 +371,7 @@ class CriticService:
             if self._use_configured_transport:
                 evaluator.validate_provider(self.transport)
             stage = "retrieval"
-            payload, evidence, coverage, feasibility_status = self._retrieve_and_pack(prepared)
+            payload, evidence, coverage, feasibility_status = self._retrieve_and_pack(prepared, debate=debate)
             logger.info("Critic assessment=%s retrieval_stage=%s search_execution=%s queries=%d/%d "
                         "claims_considered=%s claims_included=%d timings_ms=%s limitations=%s omissions=%s",
                         job["assessment_id"], coverage.failed_stage, coverage.execution, coverage.queries_completed,

@@ -21,6 +21,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gap_id", help="Current saved research-gap identifier")
     parser.add_argument("--provenance-mode", choices=("genuine", "synthetic"), default="genuine")
+    parser.add_argument("--debate", action="store_true", help="Size the first debate turn, including its publication roster.")
     parser.add_argument("--warm-wait-seconds", type=int, choices=range(1, 181), metavar="SECONDS", default=90,
                         help="Separate readiness wait between probes (default: 90 seconds)")
     args = parser.parse_args(argv)
@@ -40,7 +41,7 @@ def main(argv=None):
                     return 2
                 wait_ms = round((time.monotonic() - started) * 1000)
             print(json.dumps({"probe": label, "pre_probe_readiness_wait_ms": wait_ms,
-                              **service.diagnose_retrieval(args.gap_id, args.provenance_mode)}, indent=2),
+                              **service.diagnose_retrieval(args.gap_id, args.provenance_mode, debate=args.debate)}, indent=2),
                   flush=True)
     except CriticNotFound:
         print("The selected candidate was not found in that provenance mode.", file=sys.stderr)

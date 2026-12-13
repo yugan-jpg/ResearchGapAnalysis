@@ -6,6 +6,23 @@ from app.modules.contradiction_detection.repository import ComparisonRepository,
 from app.schemas.comparisons import ComparisonContext
 
 
+def comparison_gap_bases(comparison, sources):
+    """A verified comparison can justify considering a question within its scope."""
+    relationship = comparison["relationship"]
+    bases = set()
+    if relationship == "direct_contradiction":
+        bases.add("direct_contradiction")
+    verified_mismatches = set(comparison.get("mismatch_types", [])).intersection(
+        comparison["primary"]["mismatch_types"], comparison["secondary"]["mismatch_types"],
+    )
+    if verified_mismatches or relationship == "partial_contradiction":
+        bases.add("supported_mismatch")
+    if any(source["category"] in {"limitation", "uncertainty", "future_research"}
+           for source in sources):
+        bases.add("documented_limitation")
+    return bases
+
+
 class EvidenceUnavailable(ValueError):
     def __init__(self, message, reason="no_eligible_evidence"):
         super().__init__(message)

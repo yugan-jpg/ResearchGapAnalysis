@@ -18,6 +18,16 @@ def _source_key(item):
     return item.paper_id, item.chunk_id, item.page_number
 
 
+def publication_roster(labels, rows, qualifiers):
+    """Group admitted citations by publication, regardless of how each was retrieved."""
+    references = {}
+    for row in rows:
+        references.setdefault(row["paper_id"], []).append(row["reference"])
+    for ref, row in qualifiers.items():
+        references.setdefault(row["paper_id"], []).append(ref)
+    return {alias: {"label": labels[alias], "refs": refs} for alias, refs in references.items()}
+
+
 def shared_source_texts(database, evidence):
     """Read each source with multiple contextual windows once, for exact overlap detection."""
     counts = Counter(_source_key(item) for item in evidence if item.surrounding_text)
@@ -139,7 +149,7 @@ def _include_feasibility(payload, coverage, assessment, over_budget, *, fields=_
         coverage.omissions["feasibility_detail_budget"] += len(result["dimensions"])
 
 
-def bounded_payload(prepared, config, retrieved, coverage, *, transport=None, source_texts=None, publications=()):
+def bounded_payload(prepared, config, retrieved, coverage, *, transport=None, source_texts=None, publications=(), debate=False):
     gap, required = prepared.gap, prepared.evidence
     passages = {}
     for item in required:
@@ -169,6 +179,11 @@ def bounded_payload(prepared, config, retrieved, coverage, *, transport=None, so
         payload["unresolved_question"] = gap.unresolved_question
     paper_ids = dict.fromkeys(item.paper_id for item in [*required, *retrieved])
     aliases = {paper_id: f"D{i}" for i, paper_id in enumerate(paper_ids, 1)}
+    if debate:
+        original_papers = {item.paper_id for item in required}
+        labels = {alias: f"{'Candidate' if paper_id in original_papers else 'Retrieved'} publication {paper_id}"
+                  for paper_id, alias in aliases.items()}
+        labels.update({aliases[item.paper_id]: item.paper_title for item in [*required, *retrieved] if item.paper_title})
     if passages:
         payload["qualifier_passages"] = {
             item.reference: {"paper_id": aliases[item.paper_id], "page_number": item.page_number, "quote": item.quote}
@@ -188,7 +203,10 @@ def bounded_payload(prepared, config, retrieved, coverage, *, transport=None, so
         else:
             coverage.omissions.pop("retrieved_surrounding_budget", None)
         payload["evidence"] = rows
-        payload["paper_titles"] = {aliases[item.paper_id]: item.paper_title for item in items if item.paper_title}
+        if debate:
+            payload["publications"] = publication_roster(labels, rows, payload.get("qualifier_passages", {}))
+        else:
+            payload["paper_titles"] = {aliases[item.paper_id]: item.paper_title for item in items if item.paper_title}
         excerpts = _shared_excerpts(claims, rows, source_texts or {})
         papers = {item.paper_id for item in items}
         groups = [[aliases[paper] for paper in group if paper in papers] for group in publications]

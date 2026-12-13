@@ -11,7 +11,7 @@ from app.modules.claim_extraction.repository import ClaimRepository
 from app.modules.claim_extraction.selection import same_publication, trusted_claims
 from app.modules.claim_extraction.service import ClaimExtractionService
 from app.modules.contradiction_detection.evaluator import PairEvaluator
-from app.modules.contradiction_detection.repository import ComparisonRepository
+from app.modules.contradiction_detection.repository import ComparisonRepository, candidate_id
 from app.modules.contradiction_detection.service import ComparisonService
 from app.modules.devils_advocate.service import CriticService
 from app.modules.embeddings.backfill import EmbeddingBackfillService
@@ -19,7 +19,7 @@ from app.modules.embeddings.errors import EmbeddingError
 from app.modules.embeddings.repository import EmbeddingRepository
 from app.modules.embeddings.service import get_embedding_service
 from app.modules.feasibility_checker.service import FeasibilityService
-from app.modules.research_gap_analysis.evidence import EvidenceUnavailable
+from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, comparison_gap_bases
 from app.modules.research_gap_analysis.jobs import WorkInProgress, failure_reason
 from app.modules.research_gap_analysis.limitation import ANCHOR_CATEGORIES
 from app.modules.research_gap_analysis.service import GapService
@@ -106,13 +106,6 @@ class PipelineStages:
         self._admit(paper_id, mode)
         settings = self.settings
         repository = ClaimRepository(self.db, embedder=self.embedder if settings.verifier_enabled else None)
-        existing = self._trusted(paper_id, mode)
-        if not retry_failed and (len(existing) >= 3 or any(row["category"] in ANCHOR_CATEGORIES for row in existing)):
-            return StageResult("completed", {
-                "paper_id": paper_id, "processed_chunks": 0, "new_verified_claims": 0,
-                "legacy_claims_checked": 0, "trusted_claim_sample_count": len(existing), "reused": True,
-                "remaining_chunks": repository.count_remaining_chunks(paper_id, settings.llm_model_name),
-            })
         service = ClaimExtractionService(repository, QwenClaimClient(settings), settings.llm_model_name,
                                          GroqClaimVerifier(settings))
         details = {"paper_id": paper_id, "processed_chunks": 0, "new_verified_claims": 0, "legacy_claims_checked": 0}
@@ -157,6 +150,7 @@ class PipelineStages:
             return StageResult("partial", details, "extraction_budget_reached", needs_resume=not trusted_count)
         if not trusted_count:
             return StageResult("empty", details, "no_trusted_claims")
+        details["reused"] = details["processed_chunks"] == details["legacy_claims_checked"] == 0
         return StageResult("completed", details)
 
     @staticmethod
@@ -169,36 +163,70 @@ class PipelineStages:
         if same_publication(self.db, source, target):
             return StageResult("skipped", {"comparison_ids": []}, "same_publication")
         paper_ids = sorted([source, target])
-        existing = list(self.comparisons.collection.find({"paper_ids": paper_ids})
-                        .sort([("similarity_score", -1), ("comparison_id", 1)]).limit(limit))
-        existing = [row for row in existing if self._pair_matches(row, paper_ids) and self.comparisons.sources_current(row)]
+        existing = list(self.comparisons.collection.find({
+            "paper_ids": paper_ids,
+            "$or": [{"processing_status": {"$in": ["pending", "processing"]}}, {"verification_status": "verified"}],
+        }).sort([("similarity_score", -1), ("comparison_id", 1)]).limit(self.settings.comparison_discovery_limit + limit))
+        existing = [row for row in existing if self._pair_matches(row, paper_ids)]
         verified = self.comparisons.eligible_comparisons(
-            provenance_mode=mode, comparison_ids=[row["comparison_id"] for row in existing], limit=limit,
+            provenance_mode=mode, comparison_ids=[row["comparison_id"] for row in existing], limit=max(1, len(existing)),
         )
         reusable = {row["comparison_id"] for row in verified}
         cached = [row["comparison_id"] for row in existing if row["comparison_id"] in reusable
-                  or row["processing_status"] in {"pending", "processing", "failed"}]
-        if cached:
-            return StageResult("completed", {"comparison_ids": cached, "reused": True, "queued": 0})
+                  or (row["processing_status"] in {"pending", "processing"} and self.comparisons.sources_current(row))]
 
         finder = StructuralSimilarityService(self.db, self.embedder, self.settings)
-        pairs, cursor, scanned = finder.discover(source, target, None, self.settings.comparison_discovery_limit,
-                                                  self.settings.comparison_min_similarity, mode)
-        pairs.sort(key=lambda pair: (-pair.similarity_score, pair.left.claim_id, pair.right.claim_id))
+        candidates = {}
+        scan_error = None
+        cursor = None
+        scanned = 0
+        # Spend bounded extra pages when the first shortlist contains only already evaluated pairs.
+        for _ in range(limit):
+            try:
+                pairs, cursor, page_scanned = finder.discover(
+                    source, target, cursor, self.settings.comparison_discovery_limit,
+                    self.settings.comparison_min_similarity, mode,
+                )
+            except EmbeddingError as error:
+                if not (cached or candidates):
+                    raise
+                scan_error = stage_failure(error).reason
+                break
+            scanned += page_scanned
+            pairs_by_id = {candidate_id(pair): pair for pair in pairs}
+            known = self.comparisons.collection.find(
+                {"_id": {"$in": list(pairs_by_id)}, "processing_status": {"$in": ["completed", "failed"]}},
+            )
+            for row in known:
+                # Review-only or failed comparisons need explicit reconsideration.
+                # Keep the existing refresh path for a verified but stale comparison.
+                if (row["verification_status"] != "verified" or row["_id"] in reusable
+                        or self.comparisons.sources_current(row)):
+                    pairs_by_id.pop(row["_id"])
+            candidates.update(pairs_by_id)
+            if cursor is None or len(candidates) >= limit:
+                break
+
         self._admit(source, mode)
         self._admit(target, mode)
-        queued = 0
-        discovered = []
-        for pair in pairs[:limit]:
+        discovered, queued = [], []
+        ranked = sorted(candidates.values(), key=lambda pair: (-pair.similarity_score, pair.left.claim_id, pair.right.claim_id))
+        for pair in ranked[:limit]:
             record, changed = self.comparisons.enqueue(pair, self.settings)
-            if record["processing_status"] == "completed" and not self.comparisons.sources_current(record):
+            if (record["processing_status"] == "completed" and record["verification_status"] == "verified"
+                    and not self.comparisons.sources_current(record)):
                 record = self.comparisons.queue_reevaluation(record["comparison_id"])
                 changed = True
-            discovered.append(record["comparison_id"])
-            queued += int(changed)
-        ids = list(dict.fromkeys(discovered))
+            if record["processing_status"] in {"pending", "processing"}:
+                discovered.append(record["comparison_id"])
+            if changed:
+                queued.append(record["comparison_id"])
+        ids = list(dict.fromkeys([*discovered, *cached]))[:limit]
         details = {"comparison_ids": ids, "scanned": scanned, "source_scan_truncated": cursor is not None,
-                   "queued": queued, "reused": queued == 0 and bool(ids)}
+                   "queued": len(queued), "queued_comparison_ids": queued, "next_cursor": cursor,
+                   "reused": not queued and bool(ids)}
+        if scan_error:
+            return StageResult("partial", details, scan_error)
         return StageResult("completed" if ids else "empty", details, None if ids else "no_comparison_candidates")
 
     def detect(self, ids, mode, retry_failed=False):
@@ -249,9 +277,8 @@ class PipelineStages:
         )
         if not eligible:
             return StageResult("empty", {"gap_ids": []}, "no_verified_comparison")
-        if not any(row["relationship"] in {"direct_contradiction", "partial_contradiction"}
-                   or any(row[side]["category"] in ANCHOR_CATEGORIES for side in ("left", "right"))
-                   for row in eligible):
+        eligible = [row for row in eligible if comparison_gap_bases(row, (row["left"], row["right"]))]
+        if not eligible:
             return StageResult("empty", {"gap_ids": []}, "no_comparison_gap_basis")
         comparison_ids = [row["comparison_id"] for row in eligible]
         gaps, reused = self.gaps.generate(comparison_ids, mode)

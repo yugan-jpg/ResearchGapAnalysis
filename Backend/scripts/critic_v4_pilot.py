@@ -49,7 +49,7 @@ def main(argv=None):
         if args.case != "supported" or settings.critic_max_completion_tokens != 4096:
             parser.error("The strict comparison requires the supported fixture and a 4096-token completion reserve.")
         settings = settings.model_copy(update={"critic_response_format": "json_schema"})
-    payload, evidence, _, _, _, qualifiers, fixture_review = synthetic_control(args.case)
+    payload, evidence, _, _, _, qualifiers, fixture_review = synthetic_control(args.case, debate=args.debate_preview)
     if args.dispatch_synthetic and (
         payload["provenance_mode"] != "synthetic" or any(not item.paper_id.startswith("synthetic-") for item in evidence)
     ):

@@ -79,12 +79,14 @@ def strict_response_format(model, name):
 
 
 def structured_payload(model_name, messages, response_format, *, max_completion_tokens=None, reasoning_effort=None,
-                       completion_token_field="max_completion_tokens"):
+                       completion_token_field="max_completion_tokens", include_reasoning=None):
     payload = {"model": model_name, "temperature": 0, "messages": messages, "response_format": response_format}
     if max_completion_tokens is not None:
         payload[completion_token_field] = max_completion_tokens
     if reasoning_effort is not None:
         payload["reasoning_effort"] = reasoning_effort
+    if include_reasoning is not None:
+        payload["include_reasoning"] = include_reasoning
     return payload
 
 
@@ -105,6 +107,10 @@ def _attempt_usage(usage, estimate, reserved, remaining, cumulative):
         value = usage.get(key)
         if type(value) is int and value >= 0:
             counts[field] = value
+    details = usage.get("completion_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if type(reasoning) is int and reasoning >= 0:
+        counts["reasoning_tokens"] = reasoning
     return {**counts, "estimated_input_tokens": estimate - reserved, "reserved_completion_tokens": reserved,
             "provider_tokens_remaining": remaining, "cumulative_provider_model_tokens": cumulative}
 
@@ -139,13 +145,13 @@ class QwenClaimClient:
     def structured_completion(self, messages: list[dict[str, str]], response_format: dict, *,
                               max_completion_tokens: int | None = None, deadline: float | None = None,
                               model_name: str | None = None, reasoning_effort: str | None = None,
-                              completion_token_field: str = "max_completion_tokens", on_attempt=None) -> str:
+                              completion_token_field: str = "max_completion_tokens", include_reasoning=None, on_attempt=None) -> str:
         """Request a structured chat message using the shared monitored transport."""
         model_name = model_name or self.settings.llm_model_name
         self._validate_configuration(model_name)
         payload = structured_payload(model_name, messages, response_format,
                                      max_completion_tokens=max_completion_tokens, reasoning_effort=reasoning_effort,
-                                     completion_token_field=completion_token_field)
+                                     completion_token_field=completion_token_field, include_reasoning=include_reasoning)
         try:
             # Bounded structured tasks own their attempts across all failure types.
             if on_attempt is not None:

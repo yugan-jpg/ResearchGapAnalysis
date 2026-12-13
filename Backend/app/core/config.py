@@ -95,6 +95,11 @@ class Settings(BaseSettings):
     critic_retrieval_max_claims: int = Field(default=8, ge=1, le=16)
     critic_retrieval_claims_per_paper: int = Field(default=12, ge=1, le=30)
     critic_retrieval_timeout_seconds: int = Field(default=20, ge=1, le=90)
+    critic_pipeline_debate_enabled: bool = False
+    critic_rebuttal_reasoning_effort: Literal["low", "medium", "high"] = "low"
+    critic_rebuttal_max_completion_tokens: int = Field(default=2560, ge=512, le=8192)
+    critic_rebuttal_tokens_per_minute: int = Field(default=8000, ge=1)
+    critic_rebuttal_requests_per_minute: int = Field(default=30, ge=1)
 
     @model_validator(mode="after")
     def gap_dedup_threshold_order(self):

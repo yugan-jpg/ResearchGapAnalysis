@@ -13,11 +13,19 @@ function TextList({ title, values }) {
   </div>;
 }
 
-function EvidenceLinks({ refs, source = 'gap', showEvidence }) {
+function EvidenceLinks({ refs, source = 'gap', showEvidence, contextual = false }) {
   if (!refs?.length) return null;
-  return <div className="evidence-links" aria-label="Evidence references">{refs.map((ref) =>
+  const description = contextual ? 'critic context' : source === 'critic' ? 'critic source' : 'candidate source';
+  return <div className="evidence-links" aria-label={contextual ? 'Contextual citations' : 'Evidence references'}>{refs.map((ref) =>
     <button type="button" key={ref} className="evidence-ref" onClick={() => showEvidence(source, ref)}
-      aria-label={`Inspect ${source === 'critic' ? 'critic' : 'candidate'} source ${ref}`}>{ref}</button>)}</div>;
+      aria-label={`Inspect ${description} ${ref}`}>{contextual ? `Context ${ref}` : ref}</button>)}</div>;
+}
+
+function CriticLinks({ note, showEvidence }) {
+  return <>
+    <EvidenceLinks refs={note?.evidence_refs} source="critic" showEvidence={showEvidence} />
+    <EvidenceLinks refs={note?.context_refs} source="critic" showEvidence={showEvidence} contextual />
+  </>;
 }
 
 function Overview({ gap, showEvidence }) {
@@ -80,7 +88,8 @@ function Evidence({ candidate, papers, target }) {
     {criticSources.length > 0 && <div className="inspector-section"><h3>Devil’s Advocate evidence</h3>
       {criticSources.map((citation) => <Quotation key={citation.reference} citation={citation}
         paper={papers.find(({ id }) => id === citation.paper_id)} elementId={`evidence-critic-${citation.reference}`}
-        purpose={citation.origin === 'retrieved' ? 'Retrieved' : 'Original'} />)}</div>}
+        purpose={citation.kind === 'source_context' ? 'Qualifying context'
+          : citation.origin === 'retrieved' ? 'Retrieved trusted claim' : 'Original trusted claim'} />)}</div>}
   </div>;
 }
 
@@ -106,7 +115,7 @@ function Feasibility({ data, showEvidence }) {
   </>;
 }
 
-function Critique({ data, record, showEvidence }) {
+function Critique({ data, record, showEvidence, response = false }) {
   const finding = data.verdict_reason;
   const advisory = Array.isArray(data.concerns);
   const verdict = advisory && data.verdict === 'supported' ? 'worth_exploring' : data.verdict;
@@ -115,9 +124,9 @@ function Critique({ data, record, showEvidence }) {
   ].filter(([, value]) => value);
   return <>
     <div className="assessment-summary"><Status value={verdict} />
-      <p>{finding?.rationale}</p><EvidenceLinks refs={finding?.evidence_refs} source="critic" showEvidence={showEvidence} />
-      {record.retrieval && <p className="muted small">Search coverage: {label(record.retrieval.status)}</p>}
-      {advisory && <p className="muted small">Novelty remains unverified.</p>}
+      <p>{finding?.rationale}</p><CriticLinks note={finding} showEvidence={showEvidence} />
+      {record?.retrieval && <p className="muted small">Search coverage: {label(record.retrieval.status)}</p>}
+      {advisory && record && <p className="muted small">Novelty remains unverified.</p>}
     </div>
     {!!judgments.length && <ul className="judgment-list">
       {judgments.map(([name, item]) => <li key={name}><div><strong>{name}</strong><Status value={item.status} /></div>
@@ -129,21 +138,22 @@ function Critique({ data, record, showEvidence }) {
         <p>{item.rationale}</p><EvidenceLinks refs={item.evidence_refs} source="critic" showEvidence={showEvidence} />
       </li>)}</ul>
     </details>}
-    {[['Concerns', data.concerns], ['Material objections', data.material_objections], ['Unresolved concerns', data.unresolved_concerns],
+    {[[response ? 'Responses to objections' : 'Concerns', data.concerns], ['Material objections', data.material_objections], ['Unresolved concerns', data.unresolved_concerns],
       ['Alternative explanations', data.alternative_explanations], ['Feasibility objections', data.feasibility_objections]]
       .filter(([, items]) => items?.length).map(([name, items]) => <div className="inspector-section" key={name}>
         <h4>{name}</h4><ul className="reading-list">{items.map((item, index) => <li key={index}>{item.rationale}
-          <EvidenceLinks refs={item.evidence_refs} source="critic" showEvidence={showEvidence} /></li>)}</ul>
+          <CriticLinks note={item} showEvidence={showEvidence} /></li>)}</ul>
       </div>)}
     <TextList title="Recommended revisions" values={data.recommended_revisions} />
   </>;
 }
 
-function Assessments({ candidate, run, showEvidence }) {
+export function Assessments({ candidate, run, showEvidence }) {
   const feasibility = assessmentView(candidate.feasibility, candidate.feasibility_outcome,
     run.stages.some((stage) => stage.stage === 'feasibility' && stage.status === 'skipped'));
   const critic = assessmentView(candidate.critic, candidate.critic_outcome, run.request.include_critic === false
     || run.stages.some((stage) => stage.stage === 'devils_advocate' && stage.status === 'skipped'));
+  const debate = candidate.critic?.debate;
   return <div className="reading-content">
     <section className="assessment-block">
       <div className="section-title"><h3>Preliminary feasibility</h3><Status value={feasibility.status} /></div>
@@ -152,7 +162,21 @@ function Assessments({ candidate, run, showEvidence }) {
     </section>
     <section className="assessment-block">
       <div className="section-title"><h3>Devil’s Advocate</h3><Status value={critic.status} /></div>
-      {critic.result ? <Critique data={critic.result} record={candidate.critic} showEvidence={showEvidence} /> : <>
+      {critic.result ? <>
+        {debate?.status === 'completed' && <>
+          <h4>Initial review · {candidate.critic.model_name}</h4>
+          <Critique data={debate.initial_review} showEvidence={showEvidence} />
+          <h4>Rebuttal and advisory conclusion · {debate.model_name}</h4>
+          <p className="muted small">Both views are advisory. The ranking uses the rebuttal’s recommendation.</p>
+          {debate.omitted_retrieved_claims > 0 && <p className="muted small">
+            Retrieved claims outside the rebuttal budget: {debate.omitted_retrieved_claims}
+          </p>}
+        </>}
+        {debate?.status === 'incomplete' && <Notice>
+          Debate incomplete. The initial review is available. {explain(debate.failure_reason)}
+        </Notice>}
+        <Critique data={critic.result} record={candidate.critic} showEvidence={showEvidence} response={debate?.status === 'completed'} />
+      </> : <>
         <p className="muted">{critic.reason || (critic.status === 'skipped' ? 'The critic was skipped for this candidate.'
           : 'No current critic judgment for this candidate.')}</p>
         {candidate.critic?.retrieval && <p className="muted small">Search coverage: {label(candidate.critic.retrieval.status)}</p>}

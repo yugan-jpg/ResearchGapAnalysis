@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, model_serializer, model_validator
 
 from app.schemas.research_gaps import DiscoveryPathway, Identifier, Mode
 
@@ -28,6 +28,7 @@ class CriticRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     provenance_mode: Mode = "genuine"
     reevaluate_from: Identifier | None = None
+    debate: StrictBool = False
 
 
 class EvidenceItem(BaseModel):
@@ -179,11 +180,24 @@ class CriticOutput(BaseModel):
     improvements: list[CriticText] = Field(min_length=1, max_length=6)
 
 
+class CriticReviewStatement(CriticStatement):
+    basis: Literal["evidence", "contextual_evidence", "logical_reasoning"]
+    context_refs: RefList = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        data = handler(self)
+        # Preserve the serialized form and fingerprint of reviews without contextual citations.
+        if not self.context_refs:
+            data.pop("context_refs", None)
+        return data
+
+
 class CriticReviewResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
     verdict: Literal["supported", "requires_revision", "insufficient_evidence"]
-    verdict_reason: CriticStatement
-    concerns: list[CriticStatement] = Field(min_length=1, max_length=6)
+    verdict_reason: CriticReviewStatement
+    concerns: list[CriticReviewStatement] = Field(min_length=1, max_length=6)
     recommended_revisions: list[CriticText] = Field(min_length=1, max_length=6)
 
 
@@ -342,6 +356,7 @@ class CriticViolation(BaseModel):
 class CriticAttempt(BaseModel):
     input_tokens: int | None = None
     completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
     total_tokens: int | None = None
     estimated_input_tokens: int
     reserved_completion_tokens: int
@@ -364,6 +379,30 @@ class CriticDiagnostics(BaseModel):
     violations_truncated: bool = False
 
 
+class CriticDebate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["completed", "incomplete"]
+    model_name: str
+    provider: str
+    reasoning_effort: Literal["low", "medium", "high"]
+    # Completed debates put the final rebuttal in the assessment result. Incomplete debates keep Qwen there.
+    initial_review: CriticReviewResult | None = None
+    failure_reason: str | None = None
+    omitted_retrieved_claims: int = Field(default=0, ge=0)
+    estimated_input_tokens: int | None = Field(default=None, ge=0)
+    reserved_completion_tokens: int = Field(ge=1)
+    diagnostics: CriticDiagnostics = Field(default_factory=CriticDiagnostics)
+
+    @model_validator(mode="after")
+    def keeps_the_initial_review(self):
+        if self.status == "completed":
+            if self.initial_review is None or self.failure_reason is not None:
+                raise ValueError("A completed debate keeps the initial review.")
+        elif self.initial_review is not None or not self.failure_reason:
+            raise ValueError("An incomplete debate keeps the initial review as the assessment result.")
+        return self
+
+
 class CriticAssessment(BaseModel):
     assessment_id: str
     gap_id: str
@@ -377,6 +416,7 @@ class CriticAssessment(BaseModel):
     failure_reason: str | None = None
     retry_after_seconds: int | None = Field(default=None, ge=0)
     result: CriticReviewResult | CriticResult | None = None
+    debate: CriticDebate | None = None
     contract_details: CriticReviewDetails | CriticContractDetails | CriticV4Details | None = None
     original_premises: dict[str, str]
     evidence: list[EvidenceItem] = Field(default_factory=list)
@@ -401,6 +441,8 @@ class CriticAssessment(BaseModel):
             raise ValueError("A completed critique requires validated results, evidence, and coverage.")
         if self.status not in {"completed", "stale"} and self.result is not None:
             raise ValueError("An unfinished critique cannot carry a scientific verdict.")
+        if self.debate is not None and not isinstance(self.result, CriticReviewResult):
+            raise ValueError("A debate requires an advisory review result.")
         if self.current != (self.status == "completed"):
             raise ValueError("Only completed, fresh critiques are current.")
         return self

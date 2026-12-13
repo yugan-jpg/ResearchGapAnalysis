@@ -265,9 +265,10 @@ def test_assessment_quota_continuation_preserves_checkpoints_and_updates_ranking
         # A separate, explicit retry can succeed after this terminal quota outcome.
         previous_id = outcome_units[1]["details"]["assessment_id"]
         gap_id = outcome_units[1]["key"]
-        transport.result = lambda pack: response_for(pack, "requires_revision")
-        critic = CriticService(service.db, stages.settings, transport, stages.search)
-        standalone, _ = critic.assess(gap_id, "genuine", reevaluate_from=previous_id)
+        transport.result = response_for
+        rebuttal = CriticClient(lambda pack: response_for(pack, "requires_revision"))
+        critic = CriticService(service.db, stages.settings, transport, stages.search, rebuttal_client=rebuttal)
+        standalone, _ = critic.assess(gap_id, "genuine", reevaluate_from=previous_id, debate=True)
         assert standalone.current
         dispatch_count = len(transport.calls)
         path = f"/api/analysis/{run_id}/continue"
@@ -275,11 +276,13 @@ def test_assessment_quota_continuation_preserves_checkpoints_and_updates_ranking
         for _ in range(2):
             applied = client.post(path, params={"critic_assessment_id": standalone.assessment_id})
             assert applied.status_code == 202 and applied.json()["status"] == "completed"
-        assert len(transport.calls) == dispatch_count
+        assert len(transport.calls) == dispatch_count and len(rebuttal.calls) == 1
         reranked = client.get(f"/api/analysis/{run_id}/results").json()["candidates"]
         assert {item["gap"]["gap_id"] for item in reranked} == {item["gap"]["gap_id"] for item in latest["candidates"]}
         repaired = next(item for item in reranked if item["gap"]["gap_id"] == gap_id)
         assert repaired["ranking"]["critic_assessment_id"] == standalone.assessment_id
+        assert repaired["critic"]["debate"]["initial_review"]["verdict"] == "supported"
+        assert repaired["critic"]["result"]["verdict"] == "requires_revision"
 
 
 def test_interrupted_lease_preserves_completed_steps_and_empty_results(setup, monkeypatch):

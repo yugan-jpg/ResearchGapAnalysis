@@ -283,7 +283,7 @@ class PipelineStages:
 
     def critic(self, gap_id, mode, *, reevaluate_from=None):
         assessment, reused = CriticService(self.db, self.settings, embedder=self.embedder).assess(
-            gap_id, mode, reevaluate_from,
+            gap_id, mode, reevaluate_from, debate=self.settings.critic_pipeline_debate_enabled,
         )
         details = {"assessment_id": assessment.assessment_id, "assessment_status": assessment.status, "reused": reused}
         if assessment.status == "completed" and assessment.current and assessment.result is not None:

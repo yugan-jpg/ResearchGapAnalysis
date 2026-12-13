@@ -105,6 +105,9 @@ def _critic_factors(assessment, state):
             "requires_revision": (0.35, "The reviewer recommends revising the question."),
             "insufficient_evidence": (None, "The reviewer found too little evidence for a recommendation."),
         }[result.verdict]
+        if assessment.debate is not None:
+            reason = ("Final advisory recommendation after rebuttal. " if assessment.debate.status == "completed"
+                      else "Initial review used because the rebuttal is incomplete. ") + reason
         return [
             _factor("scientific_significance", "Scientific significance has no separate assessment."),
             _factor("corpus_novelty", "Novelty remains unverified in the indexed evidence."),

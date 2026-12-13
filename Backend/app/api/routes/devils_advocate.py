@@ -25,7 +25,7 @@ def assess(gap_id: Identifier, request: CriticRequest, response: Response):
     with errors():
         try:
             assessment, reused = CriticService(get_database(), get_settings()).assess(
-                gap_id, request.provenance_mode, request.reevaluate_from)
+                gap_id, request.provenance_mode, request.reevaluate_from, debate=request.debate)
         except CriticNotFound as error:
             raise HTTPException(404, str(error)) from error
     response.headers["X-Assessment-ID"] = assessment.assessment_id

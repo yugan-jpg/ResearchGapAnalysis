@@ -11,7 +11,7 @@ sys.path[:0] = [str(BACKEND), str(BACKEND / "tests")]
 from app.core.config import get_settings
 from app.modules.claim_extraction.errors import ClaimExtractionError
 from app.modules.claim_extraction.llm_client import QwenClaimClient
-from app.modules.devils_advocate import contract, evaluator
+from app.modules.devils_advocate import contract, evaluator, rebuttal
 from app.modules.research_gap_analysis.jobs import failure_reason
 from app.modules.research_gap_analysis.llm import structured
 from app.schemas.devils_advocate import CriticOutput
@@ -35,23 +35,34 @@ def main(argv=None):
     parser.add_argument("--available-tokens", type=int, help="Verified safe provider/model token headroom after the safety margin.")
     parser.add_argument("--show-synthetic-output", action="store_true",
                         help="Display the assistant message locally on stderr for this synthetic dispatch.")
+    parser.add_argument("--debate-preview", action="store_true", help="Size both models with a mocked initial review. Never dispatches.")
     args = parser.parse_args(argv)
+    if args.debate_preview and args.dispatch_synthetic:
+        parser.error("--debate-preview cannot dispatch.")
     if args.show_synthetic_output and not args.dispatch_synthetic:
         parser.error("--show-synthetic-output requires --dispatch-synthetic.")
     from test_critic_contract import synthetic_control
 
-    settings = evaluator.provider_settings(get_settings())
+    configuration = get_settings()
+    settings = evaluator.provider_settings(configuration)
     if args.strict_schema_comparison:
         if args.case != "supported" or settings.critic_max_completion_tokens != 4096:
             parser.error("The strict comparison requires the supported fixture and a 4096-token completion reserve.")
         settings = settings.model_copy(update={"critic_response_format": "json_schema"})
-    payload, evidence, _, _, _, qualifiers, _ = synthetic_control(args.case)
+    payload, evidence, _, _, _, qualifiers, fixture_review = synthetic_control(args.case)
     if args.dispatch_synthetic and (
         payload["provenance_mode"] != "synthetic" or any(not item.paper_id.startswith("synthetic-") for item in evidence)
     ):
         parser.error("Pilot dispatch requires the isolated synthetic fixture.")
     sizing = evaluator.request_size(settings, payload)
     print(json.dumps({"case": args.case, "provenance_mode": payload["provenance_mode"], **sizing}), flush=True)
+    if args.debate_preview:
+        initial, _ = contract.resolve(CriticOutput.model_validate(fixture_review), evidence, qualifier_refs=qualifiers,
+                                      publication_groups=[], payload=payload)
+        packed, size, omitted = rebuttal.pack(rebuttal.provider_settings(configuration), payload, initial)
+        print(json.dumps({"rebuttal_model": rebuttal.MODEL, "fits": packed is not None,
+                          "omitted_retrieved_claims": omitted, **size}), flush=True)
+        return 0 if packed is not None else 2
     if not args.dispatch_synthetic:
         return 0
     if settings.llm_model_name != "qwen/qwen3.8-27b" or settings.llm_max_retries != 0:
@@ -73,7 +84,7 @@ def main(argv=None):
         resolved = contract.resolve(
             output, evidence, qualifier_refs=qualifiers,
             publication_groups=[[paper] for paper in sorted({item.paper_id for item in evidence})],
-            prompt_aliases=contract.prompt_alias_kinds(payload),
+            payload=payload,
         )
 
     def record_validation(rule, location):

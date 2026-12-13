@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from app.modules.research_gap_analysis.llm import ScientificValidationError
 from app.schemas.devils_advocate import (
     DIAGNOSTIC_ALIAS_PATTERN, MAX_CRITIC_VIOLATIONS, MAX_DIAGNOSTIC_ALIASES, CriticOutput,
-    CriticReviewDetails, CriticReviewResult, CriticStatement, CriticViolation,
+    CriticReviewDetails, CriticReviewResult, CriticReviewStatement, CriticViolation,
 )
 
 _VERDICTS = {"worth_exploring": "supported", "revise": "requires_revision", "insufficient_evidence": "insufficient_evidence"}
@@ -92,11 +92,11 @@ def prompt_alias_kinds(payload):
     rows = [*payload["evidence"], *payload.get("qualifier_passages", {}).values()]
     return {**{item["paper_id"]: "paper_alias" for item in rows},
             **{alias: "shared_excerpt" for alias in payload.get("source_excerpts", {})},
-            **{alias: "premise_id" for alias in payload["original_premises"]}}
+            **{alias: "premise_id" for alias in payload.get("original_premises", {})}}
 
 
-def _check_refs(issues, path, refs, trusted, context_aliases):
-    unexpected = [(index, ref) for index, ref in enumerate(refs) if ref not in trusted]
+def _check_refs(issues, path, refs, allowed, context_aliases):
+    unexpected = [(index, ref) for index, ref in enumerate(refs) if ref not in allowed]
     if not unexpected:
         return
     aliases = []
@@ -106,7 +106,7 @@ def _check_refs(issues, path, refs, trusted, context_aliases):
         kind = context_aliases.get(ref)
         if kind is None:
             upper = ref.upper()
-            kind = "case_variant" if upper in trusted or upper in context_aliases else "unissued_alias"
+            kind = "case_variant" if upper in allowed or upper in context_aliases else "unissued_alias"
         aliases.append({"position": position, "alias": ref, "kind": kind})
         if len(aliases) >= MAX_DIAGNOSTIC_ALIASES:
             break
@@ -114,22 +114,33 @@ def _check_refs(issues, path, refs, trusted, context_aliases):
                unreported_reference_count=len(unexpected) - len(aliases))
 
 
-def _statement(note):
-    return CriticStatement(basis="evidence" if note.refs else "logical_reasoning", rationale=note.rationale,
-                           evidence_refs=list(dict.fromkeys(note.refs)))
+def _statement(note, contextual):
+    refs = dict.fromkeys(note.refs)
+    evidence_refs = [ref for ref in refs if ref not in contextual]
+    context_refs = [ref for ref in refs if ref in contextual]
+    basis = "logical_reasoning"
+    if evidence_refs:
+        basis = "evidence"
+    elif context_refs:
+        basis = "contextual_evidence"
+    return CriticReviewStatement(basis=basis, rationale=note.rationale,
+                                evidence_refs=evidence_refs, context_refs=context_refs)
 
 
-def resolve(output, evidence, *, qualifier_refs, publication_groups, prompt_aliases):
+def resolve(output, evidence, *, qualifier_refs, publication_groups, payload):
     issues = _Issues()
-    trusted = {item.reference for item in evidence if item.kind == "trusted_claim"}
-    context_aliases = {**prompt_aliases,
-                       **{item.reference: "qualifier_passage" for item in evidence if item.kind == "source_context"}}
-    _check_refs(issues, "summary.refs", output.summary.refs, trusted, context_aliases)
+    available_claims = {item.reference for item in evidence if item.kind == "trusted_claim"}
+    available_context = {item.reference for item in evidence if item.kind == "source_context"}
+    trusted = available_claims.intersection(row["reference"] for row in payload["evidence"])
+    contextual = available_context.intersection(payload.get("qualifier_passages", {}))
+    context_aliases = {**prompt_alias_kinds(payload), **dict.fromkeys(available_context, "qualifier_passage")}
+    allowed = trusted | contextual
+    _check_refs(issues, "summary.refs", output.summary.refs, allowed, context_aliases)
     for index, note in enumerate(output.concerns):
-        _check_refs(issues, f"concerns.{index}.refs", note.refs, trusted, context_aliases)
+        _check_refs(issues, f"concerns.{index}.refs", note.refs, allowed, context_aliases)
     issues.check()
 
     return CriticReviewResult(
-        verdict=_VERDICTS[output.recommendation], verdict_reason=_statement(output.summary),
-        concerns=[_statement(note) for note in output.concerns], recommended_revisions=output.improvements,
+        verdict=_VERDICTS[output.recommendation], verdict_reason=_statement(output.summary, contextual),
+        concerns=[_statement(note, contextual) for note in output.concerns], recommended_revisions=output.improvements,
     ), CriticReviewDetails(qualifier_refs=qualifier_refs, publication_groups=publication_groups)

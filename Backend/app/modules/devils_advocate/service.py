@@ -16,7 +16,7 @@ from app.modules.claim_extraction.llm_client import QwenClaimClient
 from app.modules.claim_extraction.selection import publication_groups
 from app.modules.claim_extraction.usage import quota_provider
 from app.modules.contradiction_detection.repository import _digest
-from app.modules.devils_advocate import contract, evaluator
+from app.modules.devils_advocate import contract, evaluator, rebuttal
 from app.modules.devils_advocate.context import bounded_payload, shared_source_texts
 from app.modules.devils_advocate.repository import CriticRepository
 from app.modules.devils_advocate.retrieval import (
@@ -29,7 +29,7 @@ from app.modules.research_gap_analysis.limitation import select_limitation_evide
 from app.modules.research_gap_analysis.llm import structured
 from app.modules.research_gap_analysis.service import GapService
 from app.schemas.devils_advocate import (
-    CriticAssessment, CriticAssessmentList, CriticAttempt, CriticDiagnostics, CriticOutput, CriticReviewDetails,
+    CriticAssessment, CriticAssessmentList, CriticAttempt, CriticDebate, CriticDiagnostics, CriticOutput, CriticReviewDetails,
     CriticRule, CriticV4Details, EvidenceItem,
 )
 from app.schemas.research_gaps import Assessment, GapRecord
@@ -74,9 +74,14 @@ def _premises(gap, evidence):
     return premises, {key: list(dict.fromkeys(assertion_refs[text])) for key, text in premises.items() if assertion_refs.get(text)}
 
 
-def _result_fingerprint(result, details=None):
+def _result_fingerprint(result, details=None, debate=None):
     data = result.model_dump(mode="json")
-    return _digest([data, details.model_dump(mode="json")]) if details is not None else _digest(data)
+    if details is None:
+        return _digest(data)
+    fields = [data, details.model_dump(mode="json")]
+    if debate is not None:
+        fields.append(debate.model_dump(mode="json"))
+    return _digest(fields)
 
 
 def _assessment_fingerprint(input_key, evidence, coverage, config, feasibility_status, feasibility_id, feasibility_hash=None,
@@ -104,7 +109,7 @@ def _lease_active(prior):
 
 
 class CriticService:
-    def __init__(self, database, settings, client=None, embedder=None):
+    def __init__(self, database, settings, client=None, embedder=None, *, rebuttal_client=None):
         self.db, self.settings = database, settings
         self.repo = CriticRepository(database, settings)
         self.gaps = GapService(database, settings)
@@ -112,10 +117,12 @@ class CriticService:
         self.transport = evaluator.provider_settings(settings)
         self._use_configured_transport = client is None
         self.client = client if client is not None else QwenClaimClient(self.transport)
+        self.rebuttal_transport = rebuttal.provider_settings(settings)
+        self.rebuttal_client = rebuttal_client
         self.embedder = embedder
         self.config = retrieval_config(settings)
 
-    def _prepare(self, gap_id, mode):
+    def _prepare(self, gap_id, mode, *, debate=False):
         try:
             gap = self.gaps.get(gap_id, mode)
             if gap is None:
@@ -142,6 +149,10 @@ class CriticService:
         dependencies = [gap_id, mode, fingerprint, [item.model_dump(mode="json") for item in original],
                         premise_sources, qualifier_refs, publications, feasibility_key, self.config.model_dump(mode="json")]
         keys = tuple(_digest([*dependencies, identity]) for identity in evaluator.evaluator_fingerprints(self.transport))
+        current_rebuttal, contextual_rebuttal, original_rebuttal = rebuttal.fingerprints(self.rebuttal_transport)
+        debate_key = _digest([keys[0], current_rebuttal])
+        earlier_debates = (_digest([keys[0], contextual_rebuttal]), _digest([keys[1], original_rebuttal]))
+        keys = (debate_key, *keys, *earlier_debates) if debate else (*keys, debate_key, *earlier_debates)
         return CriticInput(gap, fingerprint, keys[0], premises, premise_sources, qualifier_refs, original, feasibility, keys[1:])
 
     def _original_evidence(self, gap):
@@ -184,7 +195,7 @@ class CriticService:
     def _current_publications(self, prepared, evidence):
         with timeout(self.config.timeout_seconds):
             current = self._fresh_input(prepared.gap.gap_id, prepared.gap.provenance_mode)
-            if (current is None or current.fingerprint != prepared.fingerprint
+            if (current is None or prepared.fingerprint not in (current.fingerprint, *current.previous_wire_fingerprints)
                     or not evidence_current(self.db, [item for item in evidence if item.origin == "retrieved"],
                                             prepared.gap.provenance_mode)):
                 raise EvidenceUnavailable("The critique dependencies changed.", "stale_evidence")
@@ -236,28 +247,18 @@ class CriticService:
             raise WorkInProgress("This input already has an assessment in progress.")
         return (latest["revision"] + 1 if latest else 0), prior_id
 
-    def assess(self, gap_id, mode, reevaluate_from=None):
-        prior = self.repo.get(reevaluate_from, mode) if reevaluate_from else None
-        if reevaluate_from and (not prior or prior["gap_id"] != gap_id):
-            raise CriticNotFound("Prior assessment not found for this candidate.")
-        prepared = self._prepare(gap_id, mode)
-        revision, parent = self._revision(prepared, prior)
+    def _generate_review(self, job, client, transport, payload, evidence, publications, diagnostics, *, second=False,
+                         max_attempts=3):
+        instructions, response_format = evaluator.request_contract()
+        diagnostics.response_format = "json_object" if second else self.settings.critic_response_format
+        json_mode = diagnostics.response_format == "json_object"
+        qualifiers = {item["reference"]: item["qualifier_refs"] for item in payload["evidence"] if item.get("qualifier_refs")}
+        resolved = None
 
-        fields = {
-            "gap_id": gap_id, "provenance_mode": mode, "discovery_pathway": prepared.gap.discovery_pathway,
-            "candidate_fingerprint": prepared.candidate_fingerprint, "reevaluated_from": parent,
-            "model_name": self.transport.llm_model_name, "provider": quota_provider(self.transport.llm_api_url),
-            "prompt_version": evaluator.PROMPT_VERSION, "original_premises": prepared.premises,
-            "original_paper_ids": sorted({item.paper_id for item in prepared.evidence}),
-            "retrieval_config": self.config.model_dump(mode="python"),
-        }
-        job, owner = self.repo.reserve(prepared.fingerprint, revision, fields)
-        if not owner:
-            return self.present(job, prepared), True
-
-        values = {}
-        diagnostics = CriticDiagnostics()
-        stage = "provider_configuration"
+        def validate(output):
+            nonlocal resolved
+            resolved = contract.resolve(output, evidence, qualifier_refs=qualifiers,
+                                        publication_groups=publications, payload=payload)
 
         def record_validation(rule, field):
             diagnostics.failed_stage = "response_validation"
@@ -280,11 +281,90 @@ class CriticService:
         def record_attempt(usage):
             attempt = CriticAttempt.model_validate(usage)
             diagnostics.attempts.append(attempt)
-            logger.info("Critic assessment=%s attempt=%d input_tokens=%s completion_tokens=%s total_tokens=%s "
-                        "estimated_input_tokens=%d reserved_completion_tokens=%d cumulative_provider_model_tokens=%s",
-                        job["assessment_id"], len(diagnostics.attempts), attempt.input_tokens, attempt.completion_tokens,
-                        attempt.total_tokens, attempt.estimated_input_tokens, attempt.reserved_completion_tokens,
-                        attempt.cumulative_provider_model_tokens)
+            logger.info("Critic assessment=%s model=%s attempt=%d input_tokens=%s completion_tokens=%s reasoning_tokens=%s "
+                        "total_tokens=%s estimated_input_tokens=%d reserved_completion_tokens=%d cumulative_provider_model_tokens=%s",
+                        job["assessment_id"], transport.llm_model_name, len(diagnostics.attempts), attempt.input_tokens,
+                        attempt.completion_tokens, attempt.reasoning_tokens, attempt.total_tokens,
+                        attempt.estimated_input_tokens, attempt.reserved_completion_tokens, attempt.cumulative_provider_model_tokens)
+
+        options = rebuttal.completion_options(transport) if second else {
+            "max_completion_tokens": self.settings.critic_max_completion_tokens,
+            "completion_token_field": self.settings.critic_completion_token_field,
+        }
+        structured(
+            client, transport, CriticOutput, "gap_rebuttal" if second else "gap_critique",
+            rebuttal.INSTRUCTIONS if second else instructions, payload, validate,
+            assessment_timeout_seconds=transport.llm_timeout_seconds, max_assessment_attempts=max_attempts,
+            assessment_name="devil's advocate assessment", json_mode=json_mode, compact_payload=True,
+            response_format=response_format, on_validation_failure=record_validation,
+            json_contract=evaluator.json_contract() if json_mode else None,
+            parse_response=lambda raw: contract.parse_response(
+                raw, response_format["json_schema"]["schema"], allow_output_wrapper=json_mode),
+            on_contract_failure=record_contract, completion_options={**options, "on_attempt": record_attempt},
+        )
+        return resolved
+
+    def _rebut(self, job, initial, pending, payload, evidence, publications):
+        transport = self.rebuttal_transport
+        diagnostics = pending.diagnostics
+        stage = "context_assembly"
+        try:
+            packed, size, omitted = rebuttal.pack(transport, payload, initial)
+            pending = pending.model_copy(update={"estimated_input_tokens": size["estimated_input_tokens"],
+                                                 "omitted_retrieved_claims": omitted})
+            if packed is None:
+                diagnostics.failed_stage = stage
+                diagnostics.token_headroom = size["safe_token_budget"]
+                reason = ("rebuttal_token_budget" if size["estimated_total_tokens"] > size["safe_token_budget"]
+                          else "rebuttal_context_budget")
+                return initial, pending.model_copy(update={"failure_reason": reason})
+            stage = "provider_configuration"
+            if self.rebuttal_client is None:
+                evaluator.validate_provider(transport)
+            client = self.rebuttal_client if self.rebuttal_client is not None else QwenClaimClient(transport)
+            stage = "provider_request"
+            result, _ = self._generate_review(
+                job, client, transport, packed, evidence,
+                publications, diagnostics, second=True, max_attempts=1,
+            )
+            return result, pending.model_copy(update={"status": "completed", "initial_review": initial, "failure_reason": None})
+        except ClaimExtractionError as error:
+            diagnostics.failed_stage = diagnostics.failed_stage or stage
+            if isinstance(error, LLMRateLimitError):
+                diagnostics.rate_limit_origin = error.origin
+                diagnostics.token_headroom = error.headroom
+            return initial, pending.model_copy(update={"failure_reason": failure_reason(error)})
+        except Exception as error:
+            diagnostics.failed_stage = stage
+            logger.error("Rebuttal failed assessment=%s error_type=%s", job["assessment_id"], type(error).__name__)
+            return initial, pending.model_copy(update={"failure_reason": failure_reason(error)})
+
+    def assess(self, gap_id, mode, reevaluate_from=None, *, debate=False):
+        prior = self.repo.get(reevaluate_from, mode) if reevaluate_from else None
+        if reevaluate_from and (not prior or prior["gap_id"] != gap_id):
+            raise CriticNotFound("Prior assessment not found for this candidate.")
+        prepared = self._prepare(gap_id, mode, debate=debate)
+        revision, parent = self._revision(prepared, prior)
+
+        fields = {
+            "gap_id": gap_id, "provenance_mode": mode, "discovery_pathway": prepared.gap.discovery_pathway,
+            "candidate_fingerprint": prepared.candidate_fingerprint, "reevaluated_from": parent,
+            "model_name": self.transport.llm_model_name, "provider": quota_provider(self.transport.llm_api_url),
+            "prompt_version": evaluator.PROMPT_VERSION, "original_premises": prepared.premises,
+            "original_paper_ids": sorted({item.paper_id for item in prepared.evidence}),
+            "retrieval_config": self.config.model_dump(mode="python"),
+        }
+        job, owner = self.repo.reserve(prepared.fingerprint, revision, fields, debate=debate)
+        if not owner:
+            return self.present(job, prepared), True
+        if debate and job.get("debate_started"):
+            # A crash can leave a provider dispatch ambiguous. Never redispatch that revision.
+            saved = job.get("debate_checkpoint") or {"status": "failed", "failure_reason": "debate_interrupted"}
+            return self.present(self.repo.finish(job, {**saved, "debate_checkpoint": None}), prepared), True
+
+        values = {}
+        diagnostics = CriticDiagnostics()
+        stage = "provider_configuration"
 
         try:
             if self._use_configured_transport:
@@ -319,44 +399,41 @@ class CriticService:
             else:
                 stage = "dependency_validation"
                 publications = self._current_publications(prepared, evidence)
+                if debate:
+                    self.repo.checkpoint(job, {"debate_started": True})
                 stage = "provider_request"
-                diagnostics.response_format = self.settings.critic_response_format
-                instructions, response_format = evaluator.request_contract()
-                qualifiers = {item["reference"]: item["qualifier_refs"] for item in payload["evidence"] if item.get("qualifier_refs")}
-                prompt_aliases = contract.prompt_alias_kinds(payload)
-
-                resolved = None
-
-                def validate(output):
-                    nonlocal resolved
-                    resolved = contract.resolve(output, evidence, qualifier_refs=qualifiers,
-                                                publication_groups=publications,
-                                                prompt_aliases=prompt_aliases)
-
-                structured(
-                    self.client, self.transport, CriticOutput, "gap_critique", instructions, payload, validate,
-                    assessment_timeout_seconds=self.transport.llm_timeout_seconds,
-                    assessment_name="devil's advocate assessment", json_mode=diagnostics.response_format == "json_object",
-                    compact_payload=True,
-                    response_format=response_format, on_validation_failure=record_validation,
-                    json_contract=evaluator.json_contract() if diagnostics.response_format == "json_object" else None,
-                    parse_response=lambda raw: contract.parse_response(
-                        raw, response_format["json_schema"]["schema"],
-                        allow_output_wrapper=diagnostics.response_format == "json_object"),
-                    on_contract_failure=record_contract,
-                    completion_options={"max_completion_tokens": self.settings.critic_max_completion_tokens,
-                                        "completion_token_field": self.settings.critic_completion_token_field,
-                                        "on_attempt": record_attempt})
+                result, details = self._generate_review(
+                    job, self.client, self.transport, payload, evidence, publications, diagnostics,
+                    max_attempts=1 if debate else 3,
+                )
                 stage = "dependency_validation"
                 if self._current_publications(prepared, evidence) != publications:
                     raise EvidenceUnavailable("The critique publication identity changed.", "stale_evidence")
-                result, details = resolved
-                values.update(status="completed", result=result.model_dump(mode="json"),
-                              assessment_fingerprint=_assessment_fingerprint(
-                                  prepared.fingerprint, evidence, coverage, self.config, feasibility_status,
-                                  feasibility_id, feasibility_hash, publications),
+                values["assessment_fingerprint"] = _assessment_fingerprint(
+                    prepared.fingerprint, evidence, coverage, self.config, feasibility_status,
+                    feasibility_id, feasibility_hash, publications,
+                )
+                debate_record = None
+                if debate:
+                    transport = self.rebuttal_transport
+                    pending = CriticDebate(
+                        status="incomplete", model_name=transport.llm_model_name, provider=quota_provider(transport.llm_api_url),
+                        reasoning_effort=transport.critic_rebuttal_reasoning_effort, failure_reason="rebuttal_interrupted",
+                        reserved_completion_tokens=transport.critic_rebuttal_max_completion_tokens,
+                    )
+                    self.repo.checkpoint(job, {"debate_checkpoint": {
+                        **values, "status": "completed", "failure_reason": None,
+                        "result": result.model_dump(mode="json"), "contract_details": details.model_dump(mode="json"),
+                        "debate": pending.model_dump(mode="python"), "diagnostics": diagnostics.model_dump(mode="python"),
+                        "result_fingerprint": _result_fingerprint(result, details, pending),
+                    }})
+                    result, debate_record = self._rebut(job, result, pending, payload, evidence, publications)
+                    if self._current_publications(prepared, evidence) != publications:
+                        raise EvidenceUnavailable("The critique publication identity changed.", "stale_evidence")
+                    values["debate"] = debate_record.model_dump(mode="python")
+                values.update(status="completed", result=result.model_dump(mode="json"), failure_reason=None,
                               contract_details=details.model_dump(mode="json"),
-                              result_fingerprint=_result_fingerprint(result, details), failure_reason=None)
+                              result_fingerprint=_result_fingerprint(result, details, debate_record))
         except EvidenceUnavailable as error:
             diagnostics.failed_stage = stage
             values.update(status="stale", failure_reason=failure_reason(error))
@@ -377,6 +454,8 @@ class CriticService:
                                    "diagnostics": diagnostics.model_dump(mode="python")})
             raise
 
+        if debate:
+            values["debate_checkpoint"] = None
         values["diagnostics"] = diagnostics.model_dump(mode="python")
         try:
             CriticAssessment.model_validate({**job, **values, "current": values["status"] == "completed"})
@@ -419,7 +498,7 @@ class CriticService:
         except (ValidationError, KeyError) as error:
             raise ClaimStorageError("The stored critique is invalid.") from error
         if not self._provenance_current(record, assessment):
-            redacted = {"result": None, "contract_details": None, "evidence": [], "original_premises": {}}
+            redacted = {"result": None, "debate": None, "contract_details": None, "evidence": [], "original_premises": {}}
             if assessment.retrieval is not None:
                 redacted["retrieval"] = assessment.retrieval.model_copy(update={"eligible_claims_by_paper": {},
                                                                               "selected_claims_by_paper": {}})
@@ -430,12 +509,12 @@ class CriticService:
             return assessment
         publications = (assessment.contract_details.publication_groups
                         if isinstance(assessment.contract_details, (CriticReviewDetails, CriticV4Details)) else None)
-        if (record.get("result_fingerprint") != _result_fingerprint(assessment.result, assessment.contract_details)
+        if (record.get("result_fingerprint") != _result_fingerprint(assessment.result, assessment.contract_details, assessment.debate)
             or assessment.assessment_fingerprint != _assessment_fingerprint(
                 record["input_fingerprint"], assessment.evidence, assessment.retrieval, assessment.retrieval_config,
                 assessment.feasibility_status, assessment.feasibility_assessment_id,
                 assessment.feasibility_result_fingerprint, publications)):
-            return assessment.model_copy(update={"status": "stale", "current": False, "result": None, "contract_details": None,
+            return assessment.model_copy(update={"status": "stale", "current": False, "result": None, "debate": None, "contract_details": None,
                                                  "evidence": [], "failure_reason": "invalid_stored_result"})
         if prepared is _UNLOADED:
             prepared = self._fresh_input(assessment.gap_id, assessment.provenance_mode)

@@ -86,7 +86,7 @@ def resolve(pack):
     return contract.resolve(
         CriticOutput.model_validate(output), evidence, qualifier_refs=qualifiers,
         publication_groups=[[item.paper_id] for item in evidence if item.kind == "trusted_claim"],
-        prompt_aliases=contract.prompt_alias_kinds(payload),
+        payload=payload,
     )
 
 
@@ -111,6 +111,35 @@ def test_optional_and_repeated_citations_are_assembled_without_an_inventory():
     result, _ = resolve(pack)
     assert result.verdict_reason.basis == "logical_reasoning" and result.verdict_reason.evidence_refs == []
     assert result.concerns[0].evidence_refs == ["L1", "R1"]
+    assert "context_refs" not in result.concerns[0].model_dump(mode="json")
+
+
+def test_supplied_qualifiers_are_attributed_separately_from_trusted_claims():
+    pack = synthetic_control("supported")
+    output = pack[-1]
+    output["summary"]["refs"] = ["S1", "S1"]
+    output["concerns"][0]["refs"] = ["S1", "L1", "R1", "S1"]
+    result, details = resolve(pack)
+    assert result.verdict_reason.basis == "contextual_evidence"
+    assert result.verdict_reason.evidence_refs == []
+    assert result.verdict_reason.model_dump(mode="json")["context_refs"] == ["S1"]
+    assert result.concerns[0].basis == "evidence"
+    assert result.concerns[0].evidence_refs == ["L1", "R1"]
+    assert result.concerns[0].context_refs == ["S1"]
+    assert details.qualifier_refs == {"L1": ["S1"]}
+
+
+def test_reference_must_be_in_both_the_request_and_the_resolved_evidence():
+    pack = synthetic_control("supported")
+    payload, evidence, *_, output = pack
+    payload["evidence"] = [row for row in payload["evidence"] if row["reference"] != "R1"]
+    evidence[:] = [row for row in evidence if row.reference != "S1"]
+    output["summary"]["refs"] = ["R1", "S1"]
+    output["concerns"][0]["refs"] = ["L1"]
+    with pytest.raises(contract.CriticValidationError) as rejected:
+        resolve(pack)
+    assert rejected.value.entries[0].field == "summary.refs"
+    assert rejected.value.entries[0].unexpected_reference_count == 2
 
 
 @pytest.mark.parametrize(("alias", "kind"), [
@@ -118,10 +147,11 @@ def test_optional_and_repeated_citations_are_assembled_without_an_inventory():
     ("P1", "premise_id"), ("R9", "unissued_alias"), ("r1", "case_variant"),
     ("[R1]", None), ("private study text", None),
 ])
-def test_invented_and_context_aliases_are_rejected_in_each_note(alias, kind):
+def test_invented_and_unavailable_aliases_are_rejected_in_each_note(alias, kind):
     pack = synthetic_control("requires_revision")
     payload, *_, output = pack
     payload["source_excerpts"] = {"X1": "Shared excerpt."}
+    payload["qualifier_passages"].clear()
     for note in (output["summary"], output["concerns"][0]):
         note["refs"].append(alias)
     with pytest.raises(contract.CriticValidationError, match="invalid_evidence_reference") as rejected:
@@ -305,7 +335,7 @@ def test_pilot_can_display_only_the_selected_synthetic_message_before_validation
     assert len(calls) == 1
     messages = calls[0]["messages"]
     assert '"summary":"$ReviewNote"' in messages[0]["content"]
-    assert "Use only evidence[].reference" in messages[0]["content"]
+    assert "In refs cite evidence[].reference or qualifier_passages keys" in messages[0]["content"]
     assert set(json.loads(messages[1]["content"])["original_premises"]) == {"P1"}
     streams = capsys.readouterr()
     report = json.loads(streams.out.splitlines()[-1])

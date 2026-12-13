@@ -18,11 +18,12 @@ from test_devils_advocate import CriticClient, Search, response_for
 from test_research_gaps import FakeClient, SAMPLING_CLAIMS, add_comparison, feasibility, insert_trusted_study, limitation_proposal
 
 
-def test_pipeline_real_adapters_generate_rank_and_reuse_trusted_limitation_gap(monkeypatch):
+@pytest.mark.parametrize("debate", [False, True])
+def test_pipeline_real_adapters_generate_rank_and_reuse_trusted_limitation_gap(monkeypatch, debate):
     db = mongomock.MongoClient().phase9
     initialize_database(db)
     settings = Settings(_env_file=None, embedding_dimensions=2, llm_model_name="primary",
-                        verifier_model_name="secondary", verifier_enabled=True)
+                        verifier_model_name="secondary", verifier_enabled=True, critic_pipeline_debate_enabled=debate)
     paper, chunk = "sampling-paper", "sampling-page"
     qualifier = "Although most results showed consistency across years, we cannot exclude biases due to this heterogeneity."
     insert_trusted_study(db, paper, chunk, SAMPLING_CLAIMS, context=qualifier)
@@ -33,10 +34,12 @@ def test_pipeline_real_adapters_generate_rank_and_reuse_trusted_limitation_gap(m
     gap_client = FakeClient({"candidates": [limitation_proposal()]})
     feasibility_client = FakeClient(feasibility())
     critic_client = CriticClient(lambda payload: response_for(payload, "insufficient_evidence"))
+    rebuttal_client = CriticClient(lambda payload: response_for(payload, "requires_revision"))
     monkeypatch.setattr(QwenClaimClient, "_request", lambda *args, **kwargs: pytest.fail("Unexpected provider request"))
     monkeypatch.setattr(feasibility_module, "QwenClaimClient", lambda settings: feasibility_client)
     monkeypatch.setattr(stage_module, "CriticService",
-                        lambda db, settings, embedder: CriticService(db, settings, client=critic_client, embedder=embedder))
+                        lambda db, settings, embedder: CriticService(
+                            db, settings, client=critic_client, embedder=embedder, rebuttal_client=rebuttal_client))
     adapters = PipelineStages(db, settings, embedder)
     adapters.gaps = GapService(db, settings, gap_client)
     service = PipelineService(db, settings, adapters)
@@ -51,7 +54,9 @@ def test_pipeline_real_adapters_generate_rank_and_reuse_trusted_limitation_gap(m
     assert candidate.gap.current and candidate.gap.discovery_pathway == "limitation"
     assert any(qualifier in citation.quote for citation in candidate.gap.evidence)
     assert candidate.feasibility.current and candidate.critic.current
-    assert candidate.critic.result.verdict == "insufficient_evidence"
+    assert candidate.critic.result.verdict == ("requires_revision" if debate else "insufficient_evidence")
+    if debate:
+        assert candidate.critic.debate.initial_review.verdict == "insufficient_evidence"
     assert candidate.ranking.gap_id == candidate.gap.gap_id
 
     second = service.create(AnalysisStart(paper_ids=[paper]))
@@ -59,6 +64,7 @@ def test_pipeline_real_adapters_generate_rank_and_reuse_trusted_limitation_gap(m
     rerun = service.results(second.run_id)
     assert rerun.run.status == "completed" and rerun.candidates[0].gap.gap_id == candidate.gap.gap_id
     assert gap_client.calls == feasibility_client.calls == len(critic_client.calls) == 1
+    assert len(rebuttal_client.calls) == int(debate)
 
     db.paper_chunks.update_one({"chunk_id": chunk}, {"$set": {"text": "The source evidence changed."}})
     assert service.results(run.run_id).candidates == []

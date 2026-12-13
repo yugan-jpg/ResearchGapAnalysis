@@ -182,15 +182,18 @@ def test_limitation_uses_multiple_trusted_claims_and_context_without_inventing_f
     assert all("Availability of records" not in query for query in search.queries)
     assert "Distinguish a study's own findings from background" in critic.calls[0][0][0]["content"]
 
-    def cite_raw_context(payload):
+    def cite_qualifier(payload):
         result = response_for(payload, "insufficient_evidence")
         raw = next(iter(payload["qualifier_passages"]))
         result["concerns"][0]["refs"] = [raw]
         return result
 
-    failed, _ = CriticService(db, settings, CriticClient(cite_raw_context), search).assess(
+    reviewed, _ = CriticService(db, settings, CriticClient(cite_qualifier), search).assess(
         gap.gap_id, "genuine", assessment.assessment_id)
-    assert failed.status == "failed" and failed.result is None
+    assert reviewed.current
+    concern = reviewed.result.concerns[0]
+    assert concern.basis == "contextual_evidence" and concern.evidence_refs == []
+    assert concern.context_refs == [item.reference for item in reviewed.evidence if item.kind == "source_context"]
     assert db.devils_advocate_assessments.find_one({"_id": assessment.assessment_id})["status"] == "completed"
 
 
@@ -1031,7 +1034,7 @@ def test_previous_v4_wire_result_remains_current_with_the_same_dependencies(setu
     initial, _ = service.assess(gap.gap_id, "genuine")
     assert initial.current
     prepared = service._prepare(gap.gap_id, "genuine")
-    key = prepared.previous_wire_fingerprints[previous_wire]
+    key = prepared.previous_wire_fingerprints[previous_wire + 1]
     assert key != prepared.fingerprint
     assessment_id = "critic:" + _digest([key, 0])
     collection = db.devils_advocate_assessments

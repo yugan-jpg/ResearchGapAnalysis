@@ -41,14 +41,14 @@ export function normalisePaper(paper) {
   };
 }
 
-async function request(path, { signal, ...options } = {}) {
+async function request(path, { signal, url = apiUrl(path), ...options } = {}) {
   const controller = new AbortController();
   const stop = () => controller.abort();
   if (signal?.aborted) stop();
   signal?.addEventListener('abort', stop, { once: true });
   const timer = setTimeout(stop, API_CONFIG.timeoutMs);
   try {
-    const response = await fetch(apiUrl(path), { ...options, signal: controller.signal });
+    const response = await fetch(url, { ...options, signal: controller.signal });
     const type = response.headers.get('content-type') || '';
     const payload = type.includes('application/json') ? await response.json() : await response.text();
     if (!response.ok) {
@@ -67,6 +67,25 @@ async function request(path, { signal, ...options } = {}) {
     signal?.removeEventListener('abort', stop);
   }
 }
+
+function authRequest(action, options) {
+  const path = `/api/auth/${action}`;
+  const url = new URL(apiUrl(path), window.location.origin);
+  // Cookies require the same site, including a matching loopback hostname.
+  const loopback = ['localhost', '127.0.0.1'];
+  if (loopback.includes(url.hostname) && loopback.includes(window.location.hostname)) {
+    url.hostname = window.location.hostname;
+  }
+  return request(path, { ...options, url: url.href, credentials: 'include', redirect: 'error' });
+}
+
+export const getSession = (signal) => authRequest('session', { signal });
+export const signIn = (email, password) => authRequest('login', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ email, password }),
+});
+export const signOut = () => authRequest('logout', { method: 'POST' });
 
 export async function listPapers({ skip = 0, signal } = {}) {
   const params = new URLSearchParams({ skip, limit: 100 });

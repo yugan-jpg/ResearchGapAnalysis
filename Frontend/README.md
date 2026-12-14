@@ -19,6 +19,8 @@ npm run dev
 
 Open [Research+](http://localhost:5173). If the API uses another address, set `VITE_API_BASE_URL` in `Frontend/.env` and restart Vite. The backend allows the configured frontend origin.
 
+Use **Sign in** with an [operator-created account](../Backend/README.md#research-accounts), or select **Continue as Guest** to enter the shared workspace. **Log out** ends an account session. The theme toggle applies across the app and remembers the setting in this browser. Keep the frontend and API on the same site for cookie-based account sessions.
+
 ## Demonstrate with an existing run
 
 1. Open **Analysis**, paste the existing run ID into **Open a saved run**, and select **Open run**. This reads progress only.

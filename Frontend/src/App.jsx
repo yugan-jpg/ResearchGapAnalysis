@@ -13,7 +13,7 @@ function currentView() {
   return !route && new URLSearchParams(window.location.search).has('run') ? 'results' : 'library';
 }
 
-export default function App() {
+export default function App({ accessControls, accessError }) {
   const [view, setView] = useState(currentView);
   const [{ papers, selectedIds, options }, setPaperSetup] = useState({ papers: [], selectedIds: [], options: DEFAULT_OPTIONS });
   const [total, setTotal] = useState(0);
@@ -175,9 +175,11 @@ export default function App() {
         <nav aria-label="Primary navigation">{views.map(([key, title]) =>
           <a href={'#' + key} key={key} aria-current={view === key ? 'page' : undefined}
             onClick={() => navigate(key)}>{title}</a>)}</nav>
+        {accessControls}
       </div>
     </header>
     <main id="workspace" tabIndex={-1} ref={workspace} className="workspace">
+      {accessError && <p className="notice notice--error" role="alert">{accessError}</p>}
       {view === 'library' && <Library papers={papers} total={total} selection={selection} mode={options.provenance_mode}
         onMode={changeMode} onSelectionChange={setPaperSelected} onAnalysis={() => navigate('analysis')} loadPapers={() => loadLibrary()}
         loadMore={() => loadLibrary(loadedThrough)} loading={libraryLoading} error={libraryError} uploading={uploading}

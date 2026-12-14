@@ -73,7 +73,7 @@ const reasons = {
   provider_json_validate_failed: 'The provider rejected the assessment output format.',
   feasibility_token_budget: 'The feasibility request exceeded the safe token budget.',
   critic_token_budget: 'The required evidence exceeded the critic’s token budget.',
-  candidate_grounding_conflict: 'The source reports external validation. The proposed question needs a narrower premise.',
+  candidate_grounding_conflict: 'The proposed premises conflict with the source evidence.',
   provider_unavailable: 'The model provider was unavailable.',
   storage_unavailable: 'Analysis storage was unavailable.',
 };

@@ -13,7 +13,7 @@ from app.schemas.comparisons import ClaimSource
 from app.schemas.research_gaps import MAX_LIMITATION_CLAIMS, ContextualPassageCitation, TrustedClaimCitation
 
 
-PROMPT_VERSION = "gap-limitation-v3"
+PROMPT_VERSION = "gap-limitation-v4"
 EVIDENCE_VERSION = "limitation-evidence-v1"
 ANCHOR_CATEGORIES = {"limitation", "uncertainty", "future_research"}
 INSTRUCTIONS = """Propose testable research questions about documented limitations or unresolved issues.

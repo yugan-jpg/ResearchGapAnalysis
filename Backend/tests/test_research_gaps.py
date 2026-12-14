@@ -175,6 +175,127 @@ def test_targeted_grounding_checks_same_paper_body_without_extra_generation(setu
     assert fake.calls == 1
 
 
+@pytest.mark.parametrize(
+    ("external", "quote", "context", "question", "analysis", "scope"),
+    [
+        pytest.param(
+            True,
+            (
+                "Overall, the approach of training deep learning models on increasingly large and publicly "
+                "available image datasets presents a clear path toward smartphone-assisted crop disease "
+                "diagnosis on a massive global scale."
+            ),
+            (
+                "Training and internal evaluation used a dataset of leaf images collected under controlled "
+                "conditions."
+            ),
+            (
+                "Does the deep convolutional neural network trained on the publicly available controlled "
+                "dataset maintain its reported 99.35% accuracy when evaluated on leaf images captured under "
+                "real-world field conditions with varying lighting, backgrounds, and device cameras?"
+            ),
+            {
+                "affected_inference": (
+                    "The claim that the approach achieves near‑perfect accuracy and thus is feasible for "
+                    "massive smartphone‑assisted crop disease diagnosis."
+                ),
+                "observable_outcome": (
+                    "Measured classification accuracy (and top‑5 accuracy) on a field‑collected test set "
+                    "compared to the 99.35% held‑out test accuracy."
+                ),
+                "why_unresolved": (
+                    "The source only reports results on a controlled dataset; no evaluation on in‑situ images "
+                    "is provided, leaving uncertainty about generalization to real‑world conditions."
+                ),
+                "unsupported_assumptions": ["The controlled dataset is representative of field variability","Smartphone cameras in the field produce images of comparable quality to the dataset"],
+            },
+            [
+                "Evaluation limited to images collected under controlled laboratory conditions",
+                "No assessment of environmental variability such as lighting, occlusion, or device heterogeneity",
+            ],
+            id="candidate-4-controlled-only",
+        ),
+        pytest.param(
+            False,
+            (
+                "Also, the datasets used in the works have not been made public, thereby, impacting "
+                "reproducibility."
+            ),
+            (
+                "These works are limited to a particular crop. In contrast, we curate real-life images to "
+                "create a publicly available dataset."
+            ),
+            (
+                "Can independent researchers reproduce the reported classification accuracies of PlantDoc "
+                "models when the original dataset and code are not publicly available?"
+            ),
+            {
+                "affected_inference": (
+                    "Reported accuracy improvements are assumed to be reproducible by others."
+                ),
+                "observable_outcome": (
+                    "An independent replication study using the same methodology but without access to the "
+                    "original dataset yields comparable accuracy metrics."
+                ),
+                "why_unresolved": (
+                    "The paper states that datasets used in prior works have not been made public, limiting "
+                    "reproducibility; no replication attempts are documented."
+                ),
+                "unsupported_assumptions": ["Researchers can reconstruct an equivalent dataset from publicly available sources","Implementation details are sufficient for exact replication"],
+            },
+            [
+                "Only the PlantDoc dataset is claimed to be public; other datasets referenced remain unavailable",
+                "Code and training hyperparameters are not fully disclosed",
+            ],
+            id="candidate-6-prior-dataset-attribution",
+        ),
+    ],
+)
+def test_final_plant_run_grounding_replays_the_two_drafts(setup, external, quote, context, question, analysis, scope):
+    db, settings, _ = setup
+    paper = "plant-fixture"
+    insert_trusted_study(db, paper, "anchor", [("limit", "limitation", quote)], context=context)
+    if external:
+        db.paper_chunks.insert_one({
+            "paper_id": paper, "page_number": 7, "chunk_index": 18, "chunk_id": "external-results",
+            "text": (
+                "We obtained two small, verified datasets. Using the best model on these datasets, we obtained an "
+                "overall accuracy of 31.40% in dataset 1, and 31.69% in dataset 2, in successfully predicting the "
+                "correct class label (i.e., crop and disease information) from among 38 possible class labels."
+            ),
+        })
+    candidate = limitation_proposal(research_question=question, scope_limitations=scope, supporting_refs=[],
+                                   qualifying_refs=["S1"])
+    candidate["limitation_analysis"] = {**analysis, "anchor_refs": ["L1"]}
+    corrected = limitation_proposal(research_question=(
+        "How does classification accuracy vary across device and lighting conditions in prospectively collected images?"
+        if external else
+        "How closely can researchers reproduce the reported accuracies using the publicly available PlantDoc dataset?"
+    ), supporting_refs=[], qualifying_refs=["S1"])
+    corrected["limitation_analysis"] = {
+        **candidate["limitation_analysis"],
+        "why_unresolved": (
+            "The existing external results leave performance across specified devices and lighting conditions uncertain."
+            if external else analysis["why_unresolved"]
+        ),
+        "observable_outcome": "The measured difference in classification accuracy under the stated test protocol.",
+    }
+    corrected["scope_limitations"] = (
+        ["The broader results depend on the selected devices and lighting conditions."]
+        if external else scope
+    )
+
+    fake = FakeClient({"candidates": [candidate, corrected]})
+    service = GapService(db, settings, fake)
+    refs = [ClaimReference(paper_id=paper, claim_id="limit")]
+    rows, reused = generate_limitation(service, refs)
+    assert not reused and fake.calls == 1
+    saved, = rows
+    assert saved.research_question == corrected["research_question"] and saved.current
+    assert db.research_gaps.count_documents({}) == 1
+    assert db.analysis_runs.find_one({"gap_ids": [saved.gap_id]})["grounding_withheld"] == 1
+
+
 @pytest.mark.parametrize("relationship,mismatches", [("agreement", []), ("contextual_differences", [])])
 def test_ordinary_differences_alone_cannot_generate_candidates(setup, relationship, mismatches):
     db, settings, _ = setup

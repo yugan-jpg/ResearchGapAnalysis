@@ -14,6 +14,7 @@ from app.modules.research_gap_analysis.evidence import EvidenceUnavailable
 
 logger = logging.getLogger("uvicorn.error").getChild("research_gaps")
 SCIENTIFIC_GROUNDING = """Limit absence statements to what the supplied evidence reports unless it establishes broader coverage.
+Keep related-work limitations attached to the studies that reported them, including in the question's premise.
 Distinguish possible bias from demonstrated bias, and observed association from causation.
 Ask a neutral, observable question that allows for no difference or an unexpected direction.
 Treat data access, comparability, and feasibility as unknown unless the evidence establishes them."""

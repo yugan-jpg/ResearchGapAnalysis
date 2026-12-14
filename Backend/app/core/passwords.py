@@ -21,6 +21,6 @@ def password_hash(password: str, salt: bytes) -> bytes:
 
 def new_account(email: str, password: str) -> dict:
     email = normalize_email(email)
-    validate_password(password, minimum=app)
+    validate_password(password, minimum=8)
     salt = secrets.token_bytes(16)
     return {"_id": email, "salt": salt, "password_hash": password_hash(password, salt)}

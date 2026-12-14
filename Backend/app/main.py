@@ -12,7 +12,6 @@ from app.api.routes.search import router as search_router
 from app.api.routes.research_gaps import router as research_gaps_router
 from app.api.routes.devils_advocate import router as devils_advocate_router
 from app.api.routes.analysis import router as analysis_router
-from app.api.routes.auth import router as auth_router
 from app.core.config import get_settings
 from app.db.indexes import initialize_database
 from app.db.mongodb import close_mongo_client, get_database
@@ -35,7 +34,7 @@ app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_url],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
 )
@@ -48,7 +47,6 @@ app.include_router(comparisons_router, prefix=settings.api_prefix)
 app.include_router(research_gaps_router, prefix=settings.api_prefix)
 app.include_router(devils_advocate_router, prefix=settings.api_prefix)
 app.include_router(analysis_router, prefix=settings.api_prefix)
-app.include_router(auth_router, prefix=settings.api_prefix)
 
 
 @app.get("/", tags=["system"], include_in_schema=False)

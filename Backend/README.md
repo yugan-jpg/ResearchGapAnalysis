@@ -47,18 +47,6 @@ python scripts/migrate_paper_provenance.py --paper-id "<paper-id>" --expected-fi
 
 For synthetic fixtures, set `evidence_mode` to `synthetic` in both `/api/comparisons/similar` and `/api/comparisons/detect`; both papers must be synthetic. Ordinary comparison listings include historical records, with changed context marked stale. Future downstream consumers should use `trusted_claims` and `ComparisonRepository.eligible_comparisons` rather than interpreting raw listings as trusted evidence. Verified relationships do not automatically constitute research gaps.
 
-## Research accounts
-
-Create a demo account from `Backend` with the configured MongoDB connection. The command prompts for the email and password without putting the password in shell history.
-
-```powershell
-.\.venv\Scripts\python.exe scripts\create_user.py
-```
-
-Account endpoints are `POST /api/auth/login`, `GET /api/auth/session`, and `POST /api/auth/logout`. The account uses a salted scrypt hash. An HttpOnly browser cookie identifies a revocable session with an eight-hour server expiry. This login coexists with the shared guest workspace and its existing API access model.
-
-For local use, open `http://localhost:5173` and keep `FRONTEND_URL` set to that exact origin. For hosted sign-in, serve the frontend and API over HTTPS on the same site and set `FRONTEND_URL` to the deployed frontend origin. Apply a login request rate limit at the reverse proxy for an internet-facing deployment.
-
 ## API Endpoints
 
 ### Phase 1 — Backend Foundation

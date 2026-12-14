@@ -68,7 +68,7 @@ def _shared_excerpts(items, rows, texts):
         if expected == item.surrounding_text:
             windows.setdefault(_source_key(item), []).append((left, right, row))
 
-    excerpts = {}
+    excerpts = []
     for key, intervals in windows.items():
         clusters = []
         for left, right, row in sorted(intervals, key=lambda interval: interval[:2]):
@@ -81,15 +81,13 @@ def _shared_excerpts(items, rows, texts):
         for left, right, members in clusters:
             if len(members) < 2:
                 continue
-            alias = f"X{len(excerpts) + 1}"
             excerpt = texts[key][left:right].strip()
+            shared = {"evidence_refs": [member["reference"] for member in members], "text": excerpt}
             old = [{"surrounding_text": member["surrounding_text"]} for member in members]
-            compact = {"source_excerpts": {alias: excerpt}, "links": [{"context_ref": alias}] * len(members)}
-            if _payload_size(compact) < _payload_size(old):
-                excerpts[alias] = excerpt
+            if _payload_size(shared) < _payload_size(old):
+                excerpts.append(shared)
                 for member in members:
                     del member["surrounding_text"]
-                    member["context_ref"] = alias
     return excerpts
 
 
@@ -157,22 +155,19 @@ def bounded_payload(prepared, config, retrieved, coverage, *, transport=None, so
             key = _source_key(item)
             passages.setdefault(key, {})[item.reference] = " ".join(item.quote.split())
     trusted = {item.reference: item for item in required if item.kind == "trusted_claim"}
-    premises = {}
+    premises = []
     for identifier, text in prepared.premises.items():
         source_refs = prepared.premise_sources.get(identifier, [])
         matches = [ref for ref in source_refs if ref in trusted and trusted[ref].quote == text]
-        if len(matches) == 1:
-            premises[identifier] = {"quote_from": matches[0], "source_refs": source_refs}
-        elif source_refs:
-            premises[identifier] = {"text": text, "source_refs": source_refs}
-        else:
-            premises[identifier] = text
+        if len(matches) == len(source_refs) == 1:
+            continue  # The exact statement is already present as original evidence.
+        premises.append({"text": text, "source_refs": source_refs} if source_refs else text)
     payload = {
         "provenance_mode": gap.provenance_mode, "discovery_pathway": gap.discovery_pathway,
         "research_question": gap.research_question,
         "gap_category": gap.primary_category.value, "scope_limitations": gap.scope_limitations,
         "proposed_observation": gap.limitation_analysis.observable_outcome if gap.limitation_analysis else None,
-        "original_premises": premises,
+        "candidate_statements": premises,
         "feasibility": None, "feasibility_status": "omitted_for_budget" if prepared.feasibility else "unavailable",
     }
     if gap.unresolved_question != gap.research_question:
@@ -210,7 +205,7 @@ def bounded_payload(prepared, config, retrieved, coverage, *, transport=None, so
         excerpts = _shared_excerpts(claims, rows, source_texts or {})
         papers = {item.paper_id for item in items}
         groups = [[aliases[paper] for paper in group if paper in papers] for group in publications]
-        for key, value in (("source_excerpts", excerpts), ("publication_groups", [group for group in groups if len(group) > 1])):
+        for key, value in (("shared_context", excerpts), ("publication_groups", [group for group in groups if len(group) > 1])):
             if value:
                 payload[key] = value
             else:

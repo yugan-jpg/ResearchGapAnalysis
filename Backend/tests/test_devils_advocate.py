@@ -334,7 +334,7 @@ def test_token_packing_omits_retrieved_claims_and_keeps_original_qualifiers(setu
     assert 0 < result.retrieval.included_claims < 8 and result.retrieval.omissions["retrieved_context_budget"] > 0
     assert [item for item in result.evidence if item.origin == "original"] == original
     payload = json.loads(client.calls[0][0][1]["content"])
-    assert payload["original_premises"].keys() == result.original_premises.keys()
+    assert "original_premises" not in payload and result.original_premises
     assert any(qualifier in item["quote"] for item in payload["qualifier_passages"].values())
     sizing = evaluator.request_size(service.transport, payload)
     assert sizing["estimated_total_tokens"] <= sizing["safe_token_budget"] == 7200
@@ -789,7 +789,7 @@ def test_context_retains_essential_qualifier_and_compact_feasibility_under_press
     payload = json.loads(client.calls[0][0][1]["content"])
     assert len(client.calls[0][0][1]["content"].encode("utf-8")) <= settings.critic_max_context_bytes
     assert any(qualifier in item["quote"] for item in payload["qualifier_passages"].values())
-    assert any(isinstance(text, dict) for text in payload["original_premises"].values())
+    assert payload["candidate_statements"]
     assert payload["feasibility"]["unknown_requirements"] == resource_detail["unknown_requirements"]
     assert result.feasibility_assessment_id == saved.assessment_id
     assert result.feasibility_result_fingerprint == saved.result_fingerprint
@@ -1034,7 +1034,7 @@ def test_previous_v4_wire_result_remains_current_with_the_same_dependencies(setu
     initial, _ = service.assess(gap.gap_id, "genuine")
     assert initial.current
     prepared = service._prepare(gap.gap_id, "genuine")
-    key = prepared.previous_wire_fingerprints[previous_wire + 1]
+    key = prepared.previous_wire_fingerprints[previous_wire + 2]
     assert key != prepared.fingerprint
     assessment_id = "critic:" + _digest([key, 0])
     collection = db.devils_advocate_assessments

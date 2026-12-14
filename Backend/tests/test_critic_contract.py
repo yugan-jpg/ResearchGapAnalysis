@@ -144,14 +144,13 @@ def test_reference_must_be_in_both_the_request_and_the_resolved_evidence():
 
 
 @pytest.mark.parametrize(("alias", "kind"), [
-    ("D1", "paper_alias"), ("S1", "qualifier_passage"), ("X1", "shared_excerpt"),
-    ("P1", "premise_id"), ("R9", "unissued_alias"), ("r1", "case_variant"),
+    ("D1", "paper_alias"), ("S1", "qualifier_passage"), ("X1", "unissued_alias"),
+    ("P4", "unissued_alias"), ("R9", "unissued_alias"), ("r1", "case_variant"),
     ("[R1]", None), ("private study text", None),
 ])
 def test_invented_and_unavailable_aliases_are_rejected_in_each_note(alias, kind):
     pack = synthetic_control("requires_revision")
     payload, *_, output = pack
-    payload["source_excerpts"] = {"X1": "Shared excerpt."}
     payload["qualifier_passages"].clear()
     for note in (output["summary"], output["concerns"][0]):
         note["refs"].append(alias)
@@ -223,9 +222,12 @@ def test_overlapping_windows_share_exact_source_text_and_preserve_publication_li
         publications=[[original.paper_id, revision.paper_id]],
     )
     rows = {row["reference"]: row for row in payload["evidence"]}
-    context = payload["source_excerpts"][rows["L1"]["context_ref"]]
+    shared, = payload["shared_context"]
+    context = shared["text"]
     assert context in text and first in context and second in context
-    assert rows["R1"]["context_ref"] == rows["L1"]["context_ref"]
+    assert shared["evidence_refs"] == ["L1", "R1"]
+    assert "original_premises" not in payload and "source_excerpts" not in payload
+    assert not payload["candidate_statements"]  # Its exact content is already in L1.
     assert all("surrounding_text" not in rows[ref] for ref in ("L1", "R1"))
     assert rows["L1"]["quote"] == first and rows["R1"]["quote"] == second
     assert payload["publication_groups"] == [[rows["L1"]["paper_id"], rows["L2"]["paper_id"]]]
@@ -265,7 +267,7 @@ def test_scope_qualifiers_and_long_premises_are_kept_server_side():
     omitted = source("R9", "paper-new", "å" * 3000, origin="retrieved")
     payload, packed, search, _ = bounded_payload(prepared, SimpleNamespace(context_bytes=12000), [omitted], coverage())
     assert len(text) > 1200
-    assert payload["original_premises"]["P1"] == {"text": text, "source_refs": ["L1", "L2"]}
+    assert payload["candidate_statements"] == [{"text": text, "source_refs": ["L1", "L2"]}]
     shown = {item["reference"]: item for item in payload["evidence"]}
     assert set(shown) == {"L1", "L2"} and search.status == "incomplete"
     assert payload["qualifier_passages"]["S1"]["quote"] == contextual.quote
@@ -336,8 +338,8 @@ def test_pilot_can_display_only_the_selected_synthetic_message_before_validation
     assert len(calls) == 1
     messages = calls[0]["messages"]
     assert '"summary":"$ReviewNote"' in messages[0]["content"]
-    assert "In refs cite evidence[].reference or qualifier_passages keys" in messages[0]["content"]
-    assert set(json.loads(messages[1]["content"])["original_premises"]) == {"P1"}
+    assert "Copy only evidence[].reference or qualifier_passages keys into refs" in messages[0]["content"]
+    assert "original_premises" not in json.loads(messages[1]["content"])
     streams = capsys.readouterr()
     report = json.loads(streams.out.splitlines()[-1])
     assert report["failure_reason"] == "response_schema_rejected"

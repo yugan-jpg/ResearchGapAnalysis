@@ -13,7 +13,7 @@ from app.schemas.comparisons import ClaimSource
 from app.schemas.research_gaps import MAX_LIMITATION_CLAIMS, ContextualPassageCitation, TrustedClaimCitation
 
 
-PROMPT_VERSION = "gap-limitation-v2"
+PROMPT_VERSION = "gap-limitation-v3"
 EVIDENCE_VERSION = "limitation-evidence-v1"
 ANCHOR_CATEGORIES = {"limitation", "uncertainty", "future_research"}
 INSTRUCTIONS = """Propose testable research questions about documented limitations or unresolved issues.
@@ -23,6 +23,8 @@ Use anchor_refs to cite trusted claims in anchor_eligible_refs. Put only additio
 supporting_refs, or return an empty supporting_refs list if the anchors suffice. Cite any other claim
 needed to establish the premise. A source_context reference can appear only in qualifying_refs. Preserve relevant
 qualifiers, including evidence that could already resolve a question. Copy only supplied reference IDs.
+Distinguish absence of an evaluation from limited evaluation. If the supplied scope is incomplete,
+ask what broader or different validation would show without asserting that it has never been performed.
 For each candidate, identify the affected inference, a specific observable outcome, and explain why
 the question is unresolved after considering the source context. State assumptions that would require
 verification, such as access to records or comparable coverage, and state the study scope. Use an empty

@@ -30,6 +30,7 @@ describe('analysis states', () => {
   it('polls active runs and honors quota waits and terminal outcomes', () => {
     expect(pollDelay({ status: 'running' })).toBe(2500);
     expect(pollDelay({ status: 'paused', retry_after_seconds: 45 })).toBe(45150);
+    expect(pollDelay({ status: 'partial', retry_after_seconds: 60 })).toBe(60150);
     expect(pollDelay({ status: 'awaiting_provenance' })).toBeNull();
     expect(pollDelay({ status: 'paused', can_continue: true })).toBeNull();
     expect(pollDelay({ status: 'partial' })).toBeNull();

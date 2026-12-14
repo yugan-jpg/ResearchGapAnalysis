@@ -98,6 +98,38 @@ def finish(client, run_id):
     pytest.fail("The run did not reach a terminal checkpoint")
 
 
+@pytest.mark.parametrize("recovers", [False, True])
+def test_terminal_quota_recovery_is_bounded_and_only_reopens_assessments(setup, monkeypatch, recovers):
+    service, stages = setup
+    monkeypatch.setattr(pipeline, "_steps_per_pass", 30)
+    original = stages.feasibility
+    calls = []
+
+    def limited(gap, mode):
+        calls.append(gap)
+        if len(calls) == 1 or not recovers:
+            raise LLMRateLimitError("Private quota response")
+        return original(gap, mode)
+
+    monkeypatch.setattr(stages, "feasibility", limited)
+    stages.critic_failure = "scientific_validation_rejected"
+    client = TestClient(app)
+    path = "/api/analysis/" + client.post("/api/analysis", json={"paper_ids": ["paper-a", "paper-b"]}).json()["run_id"]
+    before = client.get(path + "/results").json()
+    assert client.post(path + "/continue").status_code == 429 and len(calls) == 1
+    service.runs.update_one({"_id": before["run"]["run_id"]},
+                            {"$set": {"updated_at": datetime.now(timezone.utc) - timedelta(minutes=2)}})
+    assert client.get(path).json()["can_continue"]
+    upstream = list(stages.calls)
+    assert client.post(path + "/continue").status_code == 202
+    result = client.get(path + "/results").json()
+    assert stages.calls == upstream and calls == calls[:1] * 2
+    assert result["candidates"][0]["gap"] == before["candidates"][0]["gap"]
+    assert bool(result["candidates"][0]["feasibility"]) is recovers
+    assert result["candidates"][0]["critic_outcome"] == before["candidates"][0]["critic_outcome"]
+    assert client.post(path + "/continue").status_code == 409
+
+
 @pytest.mark.parametrize("critic_failure", [None, "scientific_validation_rejected", "rate_limited"])
 def test_api_returns_ranked_citations_and_keeps_gaps_after_critic_failure(setup, critic_failure):
     service, stages = setup
@@ -254,7 +286,7 @@ def test_assessment_quota_continuation_preserves_checkpoints_and_updates_ranking
     assert outcome_units[2]["status"] == "completed"
     assert service.db.devils_advocate_assessments.find_one({"_id": previous_id})["status"] == "failed"
     assert service.db.devils_advocate_assessments.count_documents({"reevaluated_from": previous_id}) == 1
-    assert client.post(f"/api/analysis/{run_id}/continue").status_code == 409
+    assert client.post(f"/api/analysis/{run_id}/continue").status_code == (429 if outcome == "exhausted" else 409)
     assert requested == [questions[0], questions[1], questions[1], questions[2]]
     assert {row["gap"]["gap_id"] for row in first_response} == {row["gap"]["gap_id"] for row in latest["candidates"]}
     for row in latest["candidates"]:

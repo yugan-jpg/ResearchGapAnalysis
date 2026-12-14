@@ -11,6 +11,7 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.modules.claim_extraction.errors import ClaimStorageError, PaperNotFoundError
+from app.modules.claim_extraction.coverage import representative_chunks
 from app.modules.claim_extraction.quality import is_factually_rejected, normalize_claim
 from app.modules.embeddings.errors import EmbeddingError
 from app.schemas.claims import ClaimCategory, ClaimResponse, ExtractedClaim
@@ -68,6 +69,20 @@ class ClaimRepository:
             )
         except PyMongoError as error:
             raise ClaimStorageError("The database could not count remaining chunks.") from error
+
+    def representative_chunk_ids(self, paper_id: str, limit: int, retry_failed=False) -> list[str]:
+        query = {"paper_id": paper_id, "text": {"$type": "string", "$ne": ""}}
+        projection = {"_id": 0, "chunk_id": 1, "chunk_index": 1, "page_number": 1,
+                      "text": 1, "claim_extraction_status": 1}
+        try:
+            first = list(self.database.paper_chunks.find(query, projection).sort("chunk_index", ASCENDING).limit(128))
+            if len(first) == 128:
+                tail = list(self.database.paper_chunks.find({**query, "chunk_index": {"$gt": first[-1]["chunk_index"]}},
+                                                          projection).sort("chunk_index", DESCENDING).limit(128))
+                first.extend(reversed(tail))
+            return representative_chunks(first, limit, retry_failed)
+        except (PyMongoError, TypeError, KeyError) as error:
+            raise ClaimStorageError("The database could not select representative chunks.") from error
 
     def neighboring_context(self, chunk: ClaimChunk) -> str:
         try:

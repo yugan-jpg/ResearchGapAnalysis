@@ -337,9 +337,13 @@ Run the MVP with one Uvicorn worker. Analysis checkpoints use the existing `anal
 
 Poll every few seconds while the run is `queued` or `running`. A pass works on at most ten sequential work items. `paused` indicates a pass limit, additional work, a busy worker, a quota wait, or expired ownership after interruption. Continue explicitly when `can_continue` is true. The service reuses completed checkpoints and the previous phases' cached work. An active lease or missing provenance review returns `409`. A pending quota wait returns `429` with `Retry-After`. `completed`, `partial`, and `failed` are terminal. A partial run can contain valid ranked candidates even when the critic failed.
 
-Extraction uses the requested chunk budget on pending chunks and reuses completed chunks. Structural discovery scans bounded pages in both directions and considers new pairs alongside current cached comparisons. The similarity stage reports how many claims it scanned and whether more remain.
+Extraction uses the requested chunk budget on pending chunks, favors distinct methods, results, discussion, and limitation sections, and reuses completed chunks. Structural discovery scans bounded pages in both directions and considers new pairs alongside current cached comparisons. The similarity stage reports how many claims it scanned and whether more remain.
 
 Gap generation uses `GAP_GENERATION_MAX_REQUEST_TOKENS` (default `7200`) as a ceiling for the estimated input plus the configured completion reserve. A lower known safe provider/model limit takes precedence. Both evidence pathways preserve trusted claims and their original source passages first. They remove redundant fields or neighboring context when needed. Temporary quota shortages can defer a unit. If the required evidence still exceeds the ceiling, the unit records `gap_token_budget_exceeded` and the pipeline continues with other work. Earlier candidates remain available. Restart with the updated code and continue the same run ID to retry an existing deferred gap unit.
+
+When a draft claims external performance was never evaluated, a bounded check of its source papers can find reported evaluations and withhold that draft. This check makes no additional model request. It covers explicit external-evaluation claims and leaves existing saved candidates available for review.
+
+A partial run with quota-blocked assessments can recover once through **Continue assessments** after its cooldown. Recovery revisits only eligible failed assessment checkpoints and refreshes ranking once. Completed candidate generation and other completed stages remain available.
 
 Feasibility uses JSON-object mode with local schema, citation, and operational-uncertainty checks. The configured retry limits still apply, with at most two provider attempts per assessment. The original candidate identity and completed feasibility results remain reusable.
 

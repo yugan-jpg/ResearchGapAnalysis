@@ -116,7 +116,8 @@ class PipelineStages:
         else:
             try:
                 if max_chunks:
-                    outcome = service.extract(paper_id, max_chunks, retry_failed=retry_failed)
+                    selected = repository.representative_chunk_ids(paper_id, max_chunks, retry_failed)
+                    outcome = service.extract(paper_id, max_chunks, retry_failed=retry_failed, chunk_ids=selected)
                     details.update(processed_chunks=outcome.processed_chunks, generated_claims=outcome.generated_claims,
                                    stored_claims=outcome.stored_claims, new_verified_claims=outcome.verification_accepted,
                                    failed_chunks=[ClaimExtractionFailure.model_validate(row).model_dump(

@@ -24,9 +24,16 @@ are grouped. Treat feasibility as preliminary. Explain uncertainty, especially w
 Absence of a match in this corpus does not establish novelty. Give an advisory recommendation, with a short reason in summary.
 Return one JSON object with recommendation, summary, and one to six concerns and improvements."""
 
-INSTRUCTIONS = _PREVIOUS_REVIEW.replace(
+_QUALIFYING_REVIEW = _PREVIOUS_REVIEW.replace(
     "Use only evidence[].reference as citation aliases in refs. Use empty refs for reasoning alone.",
     "In refs cite evidence[].reference or qualifier_passages keys. Qualifiers give context, not verified findings. Empty refs mean reasoning alone.",
+)
+
+INSTRUCTIONS = _QUALIFYING_REVIEW.replace(
+    "Read qualifier_passages and source_excerpts with the claims that reference them. quote_from points to a supplied exact quote.\n"
+    "In refs cite evidence[].reference or qualifier_passages keys. Qualifiers give context, not verified findings. Empty refs mean reasoning alone.",
+    "Check candidate_statements against the evidence. Read shared_context with its linked claims.\n"
+    "Copy only evidence[].reference or qualifier_passages keys into refs. Qualifiers give context. Use [] for reasoning alone.",
 )
 
 DEBATE_SOURCE_GUIDANCE = (
@@ -140,10 +147,11 @@ def evaluator_fingerprints(settings):
                  settings.groq_rate_safety_fraction, settings.critic_max_completion_tokens,
                  settings.critic_response_format, settings.critic_completion_token_field]
     current = _digest([PROMPT_VERSION, CRITIC_REVIEW_VERSION, INSTRUCTIONS, *transport])
+    qualifying = _digest([PROMPT_VERSION, CRITIC_REVIEW_VERSION, _QUALIFYING_REVIEW, *transport])
     previous = _digest([PROMPT_VERSION, CRITIC_REVIEW_VERSION, _PREVIOUS_REVIEW, *transport])
     historical = tuple(_digest(["devils-advocate-v4", CRITIC_CONTRACT_VERSION, CRITIC_VERDICT_POLICY_VERSION, prompt, *transport])
                        for prompt in _PREVIOUS_INSTRUCTIONS)
-    return (current, previous, *historical)
+    return (current, qualifying, previous, *historical)
 
 
 def request_contract(*, debate=False):

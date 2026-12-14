@@ -90,9 +90,7 @@ def parse_response(raw, schema, *, allow_output_wrapper=False):
 def prompt_alias_kinds(payload):
     """Identify non-citable aliases shown in the request."""
     rows = [*payload["evidence"], *payload.get("qualifier_passages", {}).values()]
-    return {**{item["paper_id"]: "paper_alias" for item in rows},
-            **{alias: "shared_excerpt" for alias in payload.get("source_excerpts", {})},
-            **{alias: "premise_id" for alias in payload.get("original_premises", {})}}
+    return {item["paper_id"]: "paper_alias" for item in rows}
 
 
 def _check_refs(issues, path, refs, allowed, context_aliases):

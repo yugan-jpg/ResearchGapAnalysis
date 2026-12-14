@@ -30,7 +30,7 @@ _SUMMARY_INSTRUCTIONS = _CONTEXTUAL_INSTRUCTIONS.replace(
     '(an array of strings).',
 )
 
-INSTRUCTIONS = _SUMMARY_INSTRUCTIONS.replace(
+_PUBLICATION_INSTRUCTIONS = _SUMMARY_INSTRUCTIONS.replace(
     "Acknowledge its strongest valid concerns, challenge unsupported inferences, and propose concrete improvements. Address the\n"
     "objections in two to four short notes.",
     "Read publications, evidence and qualifier_passages first. Independently check Qwen's material objections against "
@@ -38,6 +38,12 @@ INSTRUCTIONS = _SUMMARY_INSTRUCTIONS.replace(
     "the candidate paper. Explain what holds up and why, and give concrete improvements in two to four short notes.",
 ).replace("Correct misattributed evidence and distinguish absent data from unknown availability.",
           "Distinguish absent data from unknown availability.")
+
+
+INSTRUCTIONS = _PUBLICATION_INSTRUCTIONS.replace(
+    "In refs cite evidence[].reference or qualifier_passages keys. Qualifiers give context, not verified findings.",
+    "Read shared_context with its linked claims. Copy only evidence[].reference or qualifier_passages keys into refs.",
+)
 
 
 def provider_settings(settings):
@@ -68,7 +74,8 @@ def fingerprints(settings):
                  settings.llm_api_auth_prefix, settings.llm_timeout_seconds, settings.llm_tokens_per_minute,
                  settings.llm_requests_per_minute, settings.groq_rate_safety_fraction, settings.groq_max_throttle_wait_seconds]
     return tuple(_digest([prompt, *transport])
-                 for prompt in (INSTRUCTIONS, _SUMMARY_INSTRUCTIONS, _CONTEXTUAL_INSTRUCTIONS, _PREVIOUS_INSTRUCTIONS))
+                 for prompt in (INSTRUCTIONS, _PUBLICATION_INSTRUCTIONS, _SUMMARY_INSTRUCTIONS,
+                                _CONTEXTUAL_INSTRUCTIONS, _PREVIOUS_INSTRUCTIONS))
 
 
 def request_size(settings, payload):
@@ -89,7 +96,7 @@ def pack(settings, payload, review):
     required = [row for row in rows if row["origin"] == "original" or row["reference"] in cited]
     optional = [row for row in rows if row["origin"] == "retrieved" and row["reference"] not in cited]
     packed = {key: payload[key] for key in ("research_question", "unresolved_question", "scope_limitations",
-              "original_premises", "proposed_observation", "qualifier_passages", "publication_groups")
+              "candidate_statements", "proposed_observation", "qualifier_passages", "publication_groups")
               if payload.get(key)}
     if payload.get("feasibility"):
         packed["preliminary_feasibility"] = {key: payload["feasibility"][key]
@@ -99,16 +106,16 @@ def pack(settings, payload, review):
         {"rationale": note.rationale, "refs": [*note.evidence_refs, *note.context_refs]} for note in notes
     ]
     labels = {alias: paper["label"] for alias, paper in payload.get("publications", {}).items()}
-    contexts = payload.get("source_excerpts", {})
+    contexts = payload.get("shared_context", [])
 
     def fit(admitted):
         ordered = {row["reference"] for row in admitted}
         packed["evidence"] = [row for row in rows if row["reference"] in ordered]
-        excerpt_refs = {row.get("context_ref") for row in admitted}
-        if excerpts := {key: value for key, value in contexts.items() if key in excerpt_refs}:
-            packed["source_excerpts"] = excerpts
+        if excerpts := [{**group, "evidence_refs": [ref for ref in group["evidence_refs"] if ref in ordered]}
+                        for group in contexts if ordered.intersection(group["evidence_refs"])]:
+            packed["shared_context"] = excerpts
         else:
-            packed.pop("source_excerpts", None)
+            packed.pop("shared_context", None)
         if labels:
             packed["publications"] = publication_roster(labels, packed["evidence"], packed.get("qualifier_passages", {}))
         packed["initial_review"] = objections

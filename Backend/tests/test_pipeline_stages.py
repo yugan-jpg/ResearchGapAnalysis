@@ -117,6 +117,19 @@ def test_existing_trusted_claims_do_not_skip_fresh_chunk_budget(monkeypatch):
     assert calls == ["new-1", "new-2", "new-3"]
 
 
+def test_pipeline_selection_spreads_the_same_budget_across_paper_sections():
+    db = mongomock.MongoClient().phase9_coverage
+    repository = stage_module.ClaimRepository(db)
+    headings = ["Abstract", "Introduction", "2 Methods", "3 Results", "4 Discussion", "5 Limitations", "References"]
+    for index, label in enumerate(headings):
+        db.paper_chunks.insert_one({"paper_id": "study", "chunk_id": f"section-{index}", "chunk_index": index,
+                                    "page_number": max(1, index), "claim_extraction_status": "completed" if not index else "pending",
+                                    "text": f"{label}\nMultiple observations describe the outcomes and scope of the investigation. " * 5})
+    assert set(repository.representative_chunk_ids("study", 4)) == {f"section-{index}" for index in range(2, 6)}
+    db.paper_chunks.update_one({"chunk_id": "section-3"}, {"$set": {"claim_extraction_status": "completed"}})
+    assert "section-3" not in repository.representative_chunk_ids("study", 4, retry_failed=True)
+
+
 def test_discovery_advances_past_an_existing_comparison(monkeypatch):
     db = mongomock.MongoClient().phase9_discovery
     settings = Settings(_env_file=None, llm_model_name="primary", verifier_model_name="secondary")

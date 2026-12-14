@@ -9,6 +9,7 @@ from app.modules.claim_extraction.llm_client import QwenClaimClient, strict_resp
 from app.modules.contradiction_detection.repository import _digest
 from app.modules.research_gap_analysis.budget import pack_generation_context
 from app.modules.research_gap_analysis.evidence import EvidenceUnavailable, comparison_gap_bases, select_evidence
+from app.modules.research_gap_analysis.grounding import external_evaluation_context
 from app.modules.research_gap_analysis.jobs import acquire, failure_reason, finish
 from app.modules.research_gap_analysis import limitation
 from app.modules.research_gap_analysis.llm import (DuplicateCandidates, SCIENTIFIC_GROUNDING, ScientificValidationError,
@@ -16,7 +17,7 @@ from app.modules.research_gap_analysis.llm import (DuplicateCandidates, SCIENTIF
 from app.schemas.research_gaps import ClaimReference, GapRecord, ProposedGaps, ProposedLimitationGaps
 
 logger = logging.getLogger("uvicorn.error").getChild("research_gaps")
-PROMPT_VERSION = "gap-generation-v5"
+PROMPT_VERSION = "gap-generation-v6"
 NOVELTY = "A candidate question within the supplied corpus; novelty and scientific validity are not established."
 LIMITATION_NOVELTY = "This candidate is scoped to the supplied sources. Novelty has not been evaluated."
 INSTRUCTIONS = """Identify potential, unresolved research questions grounded in the supplied comparisons.
@@ -191,10 +192,15 @@ class GapService:
                                           "stale_evidence")
             now = datetime.now(timezone.utc)
             rows = []
+            grounding_withheld = 0
             for proposed in result.candidates:
                 data = _limitation_fields(proposed, supplied) if is_limitation else proposed.model_dump(mode="json")
                 used = list(dict.fromkeys(data["supporting_refs"] + data["qualifying_refs"]))
                 evidence = [supplied[r] for r in used]
+                papers = {row["paper_id"] for row in evidence}
+                if external_evaluation_context(self.db, data, papers, mode):
+                    grounding_withheld += 1
+                    continue
                 gap_id = "gap:" + _digest([key, _normalize(data["research_question"])])
                 record = GapRecord(**data, gap_id=gap_id, evidence=evidence, comparison_ids=job_fields["comparison_ids"],
                     discovery_pathway=discovery_pathway, claim_refs=selected_claims if is_limitation else None,
@@ -213,9 +219,12 @@ class GapService:
                         raise
                     record = GapRecord.model_validate(stored)
                 rows.append(record)
+            if grounding_withheld and not rows:
+                raise EvidenceUnavailable("The source text reports external evaluation. The proposed question needs a narrower premise.",
+                                          "candidate_grounding_conflict")
             outcome = "candidates_generated" if rows else "model_returned_empty"
             finish(self.db.analysis_runs, job, {"status": "completed", "outcome": outcome,
-                   "candidate_count": len(rows), "gap_ids": [r.gap_id for r in rows],
+                   "candidate_count": len(rows), "grounding_withheld": grounding_withheld, "gap_ids": [r.gap_id for r in rows],
                    "candidate_hashes": {r.gap_id: _candidate_digest(r) for r in rows}})
             logger.info("Gap generation stage=persistence outcome=%s candidates=%d run=%s", outcome, len(rows), key)
             return rows, False

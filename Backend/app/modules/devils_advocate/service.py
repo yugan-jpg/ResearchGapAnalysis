@@ -149,10 +149,11 @@ class CriticService:
         dependencies = [gap_id, mode, fingerprint, [item.model_dump(mode="json") for item in original],
                         premise_sources, qualifier_refs, publications, feasibility_key, self.config.model_dump(mode="json")]
         keys = tuple(_digest([*dependencies, identity]) for identity in evaluator.evaluator_fingerprints(self.transport))
-        current_rebuttal, summary_rebuttal, contextual_rebuttal, original_rebuttal = rebuttal.fingerprints(self.rebuttal_transport)
+        current_rebuttal, attributed, summary_rebuttal, contextual_rebuttal, original_rebuttal = rebuttal.fingerprints(self.rebuttal_transport)
         debate_key = _digest([keys[0], evaluator.DEBATE_SOURCE_GUIDANCE, current_rebuttal])
-        earlier_debates = (_digest([keys[0], summary_rebuttal]), _digest([keys[0], contextual_rebuttal]),
-                           _digest([keys[1], original_rebuttal]))
+        earlier_debates = (_digest([keys[1], evaluator.DEBATE_SOURCE_GUIDANCE, attributed]),
+                           _digest([keys[1], summary_rebuttal]), _digest([keys[1], contextual_rebuttal]),
+                           _digest([keys[2], original_rebuttal]))
         keys = (debate_key, *keys, *earlier_debates) if debate else (*keys, debate_key, *earlier_debates)
         return CriticInput(gap, fingerprint, keys[0], premises, premise_sources, qualifier_refs, original, feasibility, keys[1:])
 

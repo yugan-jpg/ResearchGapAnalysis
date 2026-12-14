@@ -26,6 +26,7 @@ _lease_duration = timedelta(minutes=30)
 _candidate_limit = 12
 _optional_stages = {"feasibility", "devils_advocate"}
 _assessment_quota_wait_limit = 120
+_assessment_recovery_cooldown = timedelta(minutes=1)
 
 
 class AnalysisNotFound(ValueError):
@@ -68,21 +69,30 @@ def _short_quota_wait(seconds):
     return seconds is not None and 0 <= seconds <= _assessment_quota_wait_limit
 
 
-def _legacy_assessment_units(row):
-    if row.get("assessment_recovery_initialized"):
-        return []
+def _assessment_recovery_units(row):
+    legacy = not row.get("assessment_recovery_initialized")
     recoverable = []
     for stage in row["stages"]:
         if stage["stage"] not in _optional_stages:
             continue
         for unit in stage["units"]:
             state = unit["status"], unit.get("reason")
-            skipped = state == ("skipped", "earlier_quota_limit")
-            cooled_down = state == ("failed", "rate_limited") and _short_quota_wait(unit.get("retry_after_seconds"))
-            schema_failure = stage["stage"] == "feasibility" and state == ("failed", "provider_json_validate_failed")
-            if skipped or cooled_down or schema_failure:
+            if unit["details"].get("assessment_recovery_attempted"):
+                continue
+            quota = unit["status"] == "failed" and unit.get("reason") in {"rate_limited", "assessment_quota_retry_exhausted"}
+            legacy_case = legacy and (state == ("skipped", "earlier_quota_limit") or
+                (stage["stage"] == "feasibility" and state == ("failed", "provider_json_validate_failed")))
+            if quota or legacy_case:
                 recoverable.append((stage, unit))
     return recoverable
+
+
+def _assessment_recovery_wait(row):
+    if not row.get("assessment_recovery_initialized"):
+        return 0
+    requested = max((unit.get("retry_after_seconds") or 0 for _, unit in _assessment_recovery_units(row)), default=0)
+    wait = max(_assessment_recovery_cooldown, timedelta(seconds=requested))
+    return max(0, ceil((_utc(row["updated_at"]) + wait - _now()).total_seconds()))
 
 
 class PipelineService:
@@ -136,7 +146,9 @@ class PipelineService:
         if row.get("retry_at"):
             seconds = max(0, ceil((_utc(row["retry_at"]) - _now()).total_seconds()))
         request = AnalysisStart.model_validate(row["request"])
-        reopen_assessments = status == "partial" and bool(_legacy_assessment_units(row))
+        reopen_assessments = status == "partial" and bool(_assessment_recovery_units(row))
+        if reopen_assessments:
+            seconds = max(seconds or 0, _assessment_recovery_wait(row)) or None
         can_continue = ((status in {"queued", "paused"} or reopen_assessments) and not seconds
                         or status == "awaiting_provenance" and self._papers(request) is None)
         return AnalysisProgress(run_id=row["_id"], request=request, status=status,
@@ -202,17 +214,33 @@ class PipelineService:
         now = _now()
         claimable = [{"status": {"$in": ["queued", "paused", "awaiting_provenance"]}},
                      {"status": "running", "lease_until": {"$lte": now}}]
-        legacy = self.runs.find_one({"_id": run_id, "kind": _kind, "status": "partial",
-                                     "assessment_recovery_initialized": {"$ne": True}}, {"stages": 1})
-        if legacy and _legacy_assessment_units(legacy):
-            claimable.append({"status": "partial", "assessment_recovery_initialized": {"$ne": True}})
-        return self.runs.find_one_and_update(
+        lease = {"status": "running", "lease_id": uuid4().hex, "lease_until": now + _lease_duration,
+                 "updated_at": now, "reason": None}
+        row = self.runs.find_one_and_update(
             {"_id": run_id, "kind": _kind, "$and": [
                 {"$or": claimable},
                 {"$or": [{"retry_at": None}, {"retry_at": {"$lte": now}}]},
             ]},
-            {"$set": {"status": "running", "lease_id": uuid4().hex, "lease_until": now + _lease_duration,
-                      "updated_at": now, "reason": None}, "$unset": {"retry_at": ""}},
+            {"$set": lease, "$unset": {"retry_at": ""}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if row is not None:
+            return row
+        partial = self.runs.find_one({"_id": run_id, "kind": _kind, "status": "partial"})
+        if partial is None or _assessment_recovery_wait(partial):
+            return None
+        recoverable = _assessment_recovery_units(partial)
+        if not recoverable:
+            return None
+        for stage, unit in recoverable:
+            stage["status"] = unit["status"] = "deferred"
+            unit["details"]["assessment_recovery_attempted"] = True
+        ranking = next(stage for stage in partial["stages"] if stage["stage"] == "ranking")
+        ranking.update(status="pending", units=[])
+        return self.runs.find_one_and_update(
+            {"_id": run_id, "kind": _kind, "status": "partial", "updated_at": partial["updated_at"]},
+            {"$set": {**lease, "stages": partial["stages"], "assessment_recovery_initialized": True},
+             "$unset": {"retry_at": ""}},
             return_document=ReturnDocument.AFTER,
         )
 
@@ -268,7 +296,8 @@ class PipelineService:
         retry_failed = (previous and previous["reason"] in {"rate_limited", "provider_timeout", "provider_unavailable"}
                         and stage in {"claim_extraction", "contradiction_detection"})
         options = {"retry_failed": True} if retry_failed else {}
-        quota_retry = previous and previous["reason"] == "rate_limited"
+        recovery = previous and previous["details"].get("assessment_recovery_attempted", False)
+        quota_retry = previous and (previous["reason"] == "rate_limited" or recovery)
         if stage == "devils_advocate" and quota_retry and (prior := previous["details"].get("assessment_id")):
             options["reevaluate_from"] = prior
         try:
@@ -285,9 +314,11 @@ class PipelineService:
             else:
                 if reason == "rate_limited" and quota_retry:
                     reason = "assessment_quota_retry_exhausted"
-                seconds = None
+                if reason not in {"rate_limited", "assessment_quota_retry_exhausted"}:
+                    seconds = None
+        details = {**result.details, "assessment_recovery_attempted": True} if recovery else result.details
         return AnalysisUnit(key=key, status="deferred" if deferred else result.status,
-                            reason=reason, details=result.details, retry_after_seconds=seconds)
+                            reason=reason, details=details, retry_after_seconds=seconds)
 
     def execute(self, run_id):
         """Called by the API background task. One bounded pass per explicit request."""
@@ -305,13 +336,6 @@ class PipelineService:
 
     def _execute(self, row):
         request = AnalysisStart.model_validate(row["request"])
-        recoverable = _legacy_assessment_units(row)
-        for stage, unit in recoverable:
-            stage["status"] = "deferred"
-            unit["status"] = "deferred"
-        if recoverable:
-            ranking = next(stage for stage in row["stages"] if stage["stage"] == "ranking")
-            ranking.update(status="pending", units=[])
         collected = {item["stage"]: item["units"] for item in row["stages"]}
         used = 0
         for stage, snapshot in zip(STAGES, row["stages"], strict=True):

@@ -73,6 +73,7 @@ const reasons = {
   provider_json_validate_failed: 'The provider rejected the assessment output format.',
   feasibility_token_budget: 'The feasibility request exceeded the safe token budget.',
   critic_token_budget: 'The required evidence exceeded the critic’s token budget.',
+  candidate_grounding_conflict: 'The source reports external validation. The proposed question needs a narrower premise.',
   provider_unavailable: 'The model provider was unavailable.',
   storage_unavailable: 'Analysis storage was unavailable.',
 };
@@ -81,8 +82,7 @@ export const explain = (code) => reasons[code] || label(code);
 
 export function pollDelay(run, waitingForStart = false) {
   if (isActiveRun(run) || waitingForStart) return 2500;
-  if (isTerminalRun(run)) return null;
-  if (run?.status === 'paused' && run.retry_after_seconds > 0) {
+  if (['paused', 'partial'].includes(run?.status) && run.retry_after_seconds > 0) {
     return Math.max(2500, run.retry_after_seconds * 1000 + 150);
   }
   return null;

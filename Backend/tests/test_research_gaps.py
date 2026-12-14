@@ -145,6 +145,36 @@ def test_multiple_comparisons_and_zero_candidates(setup):
     assert rows == []
 
 
+@pytest.mark.parametrize("already_evaluated", [True, False])
+def test_targeted_grounding_checks_same_paper_body_without_extra_generation(setup, already_evaluated):
+    db, settings, _ = setup
+    insert_trusted_study(db, "focus", "anchor", [("limit", "limitation", "The training data only cover a limited range of sites.")])
+    evidence_paper = "focus" if already_evaluated else "unrelated"
+    db.paper_chunks.insert_one({"paper_id": evidence_paper, "page_number": 7, "chunk_index": 18, "chunk_id": "later",
+                                "text": "We tested the calibration model on an external dataset. We obtained an accuracy of 36% "
+                                        "for classification at field stations."})
+    candidate = limitation_proposal(
+        research_question="Does the calibration model retain its classification accuracy at external field stations?",
+        supporting_refs=["L1"], qualifying_refs=[],
+    )
+    candidate["limitation_analysis"].update(
+        affected_inference="Transfer of calibration across site conditions.",
+        observable_outcome="Classification accuracy measured at field stations.",
+        why_unresolved="The generalizability of the approach remains untested.",
+    )
+    fake = FakeClient({"candidates": [candidate]})
+    service = GapService(db, settings, fake)
+    refs = [ClaimReference(paper_id="focus", claim_id="limit")]
+    if already_evaluated:
+        with pytest.raises(EvidenceUnavailable) as error:
+            generate_limitation(service, refs)
+        assert error.value.reason == "candidate_grounding_conflict" and not db.research_gaps.count_documents({})
+    else:
+        rows, _ = generate_limitation(service, refs)
+        assert len(rows) == 1 and rows[0].current
+    assert fake.calls == 1
+
+
 @pytest.mark.parametrize("relationship,mismatches", [("agreement", []), ("contextual_differences", [])])
 def test_ordinary_differences_alone_cannot_generate_candidates(setup, relationship, mismatches):
     db, settings, _ = setup
